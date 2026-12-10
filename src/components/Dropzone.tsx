@@ -1,0 +1,164 @@
+import React, { useRef, useState } from "react";
+import { FileUp, Loader2, Sparkles } from "lucide-react";
+import type { ProcessingProgress } from "@/types/invoice";
+
+interface DropzoneProps {
+  onFileSelected: (file: File) => void;
+  isProcessing: boolean;
+  progress: ProcessingProgress | null;
+  compact?: boolean;
+}
+
+export const Dropzone: React.FC<DropzoneProps> = ({
+  onFileSelected,
+  isProcessing,
+  progress,
+  compact = false,
+}) => {
+  const [isDragging, setIsDragging] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (!isProcessing) setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (isProcessing) return;
+
+    const file = Array.from(e.dataTransfer.files).find(
+      (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")
+    );
+    if (file) {
+      onFileSelected(file);
+    }
+  };
+
+  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onFileSelected(file);
+      e.target.value = "";
+    }
+  };
+
+  if (compact) {
+    return (
+      <div
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        onClick={() => !isProcessing && inputRef.current?.click()}
+        className={`flex cursor-pointer items-center justify-between rounded-lg border border-dashed px-4 py-2.5 transition-colors ${
+          isDragging
+            ? "border-blue-600 bg-blue-50"
+            : "border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50"
+        } ${isProcessing ? "pointer-events-none opacity-75" : ""}`}
+      >
+        <input
+          ref={inputRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          onChange={handleInputChange}
+          className="hidden"
+        />
+        <div className="flex items-center gap-2.5 text-sm">
+          {isProcessing ? (
+            <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+          ) : (
+            <FileUp className="h-4 w-4 text-slate-500" />
+          )}
+          <span className="font-medium text-slate-700">
+            {isProcessing && progress
+              ? progress.message
+              : "Drop another batched PDF here or click to browse"}
+          </span>
+        </div>
+        {!isProcessing && (
+          <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
+            .PDF
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      onClick={() => !isProcessing && inputRef.current?.click()}
+      className={`group flex w-full max-w-2xl cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed bg-white px-8 py-14 text-center shadow-sm transition-all ${
+        isDragging
+          ? "border-blue-600 bg-blue-50/60 ring-4 ring-blue-100"
+          : "border-slate-300 hover:border-blue-500 hover:shadow-md"
+      } ${isProcessing ? "pointer-events-none" : ""}`}
+    >
+      <input
+        ref={inputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        onChange={handleInputChange}
+        className="hidden"
+      />
+
+      <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-100 text-slate-700 transition-colors group-hover:bg-blue-50 group-hover:text-blue-600">
+        {isProcessing ? (
+          <Loader2 className="h-8 w-8 animate-spin text-blue-600" />
+        ) : (
+          <FileUp className="h-8 w-8" />
+        )}
+      </div>
+
+      {isProcessing && progress ? (
+        <div className="w-full max-w-md space-y-3">
+          <h2 className="text-lg font-semibold text-[#0F172A]">
+            Processing Batched PDF
+          </h2>
+          <p className="text-sm text-slate-600">{progress.message}</p>
+          {progress.totalPages > 0 && (
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round((progress.currentPage / progress.totalPages) * 100)
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <h2 className="text-xl font-semibold tracking-tight text-[#0F172A]">
+            Drop your batched PDF invoices here
+          </h2>
+          <p className="mt-2 max-w-md text-sm text-slate-500">
+            Automatically extracts text (with local OCR fallback for scanned
+            pages), matches vendors, splits boundaries, and saves formatted PDFs
+            directly to your local folder.
+          </p>
+          <div className="mt-6 flex items-center gap-3">
+            <span className="inline-flex items-center gap-2 rounded-lg bg-[#0F172A] px-4 py-2.5 text-sm font-medium text-white shadow-sm transition-colors group-hover:bg-blue-700">
+              <Sparkles className="h-4 w-4" />
+              Select Batched PDF
+            </span>
+          </div>
+          <p className="mt-4 text-xs text-slate-400">
+            100% local-first processing &bull; Files never leave your machine
+          </p>
+        </>
+      )}
+    </div>
+  );
+};

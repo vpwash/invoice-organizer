@@ -1,0 +1,27 @@
+[
+  {
+    "id": "nexus-tech",
+    "name": "Nexus Tech Solutions",
+    "aliases": ["Nexus Tech", "Nexus Solutions", "NTS Corp"]
+  },
+  {
+    "id": "green-leaf",
+    "name": "Green Leaf Supplies",
+    "aliases": ["Green Leaf", "GreenLeaf Supply", "GLS Office"]
+  },
+  {
+    "id": "bluestone-consulting",
+    "name": "Bluestone Consulting Group",
+    "aliases": ["Bluestone Consulting", "Bluestone Group", "BCG Advisory"]
+  },
+  {
+    "id": "apex-logistics",
+    "name": "Apex Logistics Inc",
+    "aliases": ["Apex Logistics", "Apex Freight"]
+  },
+  {
+    "id": "summit-cloud",
+    "name": "Summit Cloud Services",
+    "aliases": ["Summit Cloud", "Summit Hosting"]
+  }
+]

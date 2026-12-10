@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+.vite/
+*.tsbuildinfo
+
+# Rust / Tauri build artifacts (large compiled outputs & .exe)
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local runtime data & SQLite databases
+*.db
+*.db-shm
+*.db-wal
+invoices/
+
+# Environment & logs
+.env
+.env.local
+.env.*.local
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# OS & Editor files
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
