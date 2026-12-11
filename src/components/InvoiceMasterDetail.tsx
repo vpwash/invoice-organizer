@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Building2,
   Calendar,
+  Combine,
   DollarSign,
   FileStack,
   FolderOpen,
@@ -10,6 +11,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { Dropzone } from "@/components/Dropzone";
+import { MergeInvoicesModal } from "@/components/MergeInvoicesModal";
 import { PdfPreviewPane } from "@/components/PdfPreviewPane";
 import { VendorManagerModal } from "@/components/VendorManagerModal";
 import { processBatchedPdf } from "@/lib/pdfProcessor";
@@ -20,6 +22,7 @@ import {
   getDefaultOutputDirectory,
   listInvoices,
   loadVendors,
+  mergeExistingInvoices,
   saveInvoiceCopy,
   saveSplitInvoice,
   updateInvoiceVendor,
@@ -43,6 +46,8 @@ export const InvoiceMasterDetail: React.FC = () => {
   const [vendorsFilePath, setVendorsFilePath] = useState<string>("vendors.json");
   const [isVendorModalOpen, setIsVendorModalOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [checkedIds, setCheckedIds] = useState<number[]>([]);
+  const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
   const [outputDir, setOutputDir] = useState<string>("");
   const [batchCompanyOverride, setBatchCompanyOverride] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -122,35 +127,47 @@ export const InvoiceMasterDetail: React.FC = () => {
     if (picked) setOutputDir(picked);
   };
 
-  const handleBatchedPdf = async (file: File) => {
+  const handleBatchedPdfs = async (files: File[]) => {
+    if (files.length === 0) return;
     setErrorBanner(null);
     setIsProcessing(true);
 
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(arrayBuffer);
-
-      const splitOutputs = await processBatchedPdf(
-        bytes,
-        vendors,
-        (p) => {
-          setProgress(p);
-        },
-        batchCompanyOverride || undefined
-      );
-
       const targetDir = outputDir || (await getDefaultOutputDirectory());
       const savedRecords: InvoiceRecord[] = [];
+      const multi = files.length > 1;
 
-      for (let i = 0; i < splitOutputs.length; i++) {
-        setProgress({
-          stage: "saving",
-          currentPage: i + 1,
-          totalPages: splitOutputs.length,
-          message: `Saving ${splitOutputs[i].filename} (${i + 1}/${splitOutputs.length})...`,
-        });
-        const record = await saveSplitInvoice(targetDir, splitOutputs[i]);
-        savedRecords.push(record);
+      for (let fileIdx = 0; fileIdx < files.length; fileIdx++) {
+        const file = files[fileIdx];
+        const filePrefix = multi
+          ? `[File ${fileIdx + 1}/${files.length}: ${file.name}] `
+          : "";
+
+        const arrayBuffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuffer);
+
+        const splitOutputs = await processBatchedPdf(
+          bytes,
+          vendors,
+          (p) => {
+            setProgress({
+              ...p,
+              message: `${filePrefix}${p.message}`,
+            });
+          },
+          batchCompanyOverride || undefined
+        );
+
+        for (let i = 0; i < splitOutputs.length; i++) {
+          setProgress({
+            stage: "saving",
+            currentPage: i + 1,
+            totalPages: splitOutputs.length,
+            message: `${filePrefix}Saving ${splitOutputs[i].filename} (${i + 1}/${splitOutputs.length})...`,
+          });
+          const record = await saveSplitInvoice(targetDir, splitOutputs[i]);
+          savedRecords.push(record);
+        }
       }
 
       const refreshed = await listInvoices();
@@ -160,7 +177,7 @@ export const InvoiceMasterDetail: React.FC = () => {
       }
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : "Failed to process batched PDF."
+        err instanceof Error ? err.message : "Failed to process PDF files."
       );
     } finally {
       setIsProcessing(false);
@@ -209,6 +226,48 @@ export const InvoiceMasterDetail: React.FC = () => {
   const handleSaveInvoice = async (invoice: InvoiceRecord) => {
     setErrorBanner(null);
     return saveInvoiceCopy(invoice);
+  };
+
+  const toggleChecked = (id: number) => {
+    setCheckedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const checkedInvoices = useMemo(
+    () =>
+      checkedIds
+        .map((id) => invoices.find((inv) => inv.id === id))
+        .filter((inv): inv is InvoiceRecord => Boolean(inv)),
+    [checkedIds, invoices]
+  );
+
+  const handleConfirmMerge = async (
+    orderedInvoices: InvoiceRecord[],
+    metadata: {
+      vendor: string;
+      invoiceDate: string;
+      amount: number;
+      invoiceNumber: string | null;
+    }
+  ) => {
+    setErrorBanner(null);
+    const targetDir = outputDir || (await getDefaultOutputDirectory());
+    const merged = await mergeExistingInvoices(
+      orderedInvoices,
+      metadata,
+      targetDir
+    );
+    const [refreshed, refreshedVendors] = await Promise.all([
+      listInvoices(),
+      loadVendors(),
+    ]);
+    setInvoices(refreshed);
+    setVendors(refreshedVendors.vendors);
+    setCheckedIds([]);
+    if (merged.id !== undefined) {
+      setSelectedId(merged.id);
+    }
   };
 
   return (
@@ -292,7 +351,7 @@ export const InvoiceMasterDetail: React.FC = () => {
       {invoices.length === 0 ? (
         <main className="flex flex-1 items-center justify-center p-8">
           <Dropzone
-            onFileSelected={handleBatchedPdf}
+            onFilesSelected={handleBatchedPdfs}
             isProcessing={isProcessing}
             progress={progress}
           />
@@ -304,7 +363,7 @@ export const InvoiceMasterDetail: React.FC = () => {
           <section className="col-span-12 flex min-h-0 flex-col gap-4 lg:col-span-6 xl:col-span-5">
             <Dropzone
               compact
-              onFileSelected={handleBatchedPdf}
+              onFilesSelected={handleBatchedPdfs}
               isProcessing={isProcessing}
               progress={progress}
             />
@@ -401,12 +460,41 @@ export const InvoiceMasterDetail: React.FC = () => {
 
             {/* Processed Invoices Data Table */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+              {checkedIds.length > 0 && (
+                <div className="flex items-center justify-between border-b border-blue-100 bg-blue-50/70 px-4 py-2">
+                  <span className="text-xs font-medium text-blue-900">
+                    {checkedIds.length} selected
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCheckedIds([])}
+                      className="text-xs font-medium text-slate-600 hover:text-slate-900"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      disabled={checkedIds.length < 2}
+                      onClick={() => setIsMergeModalOpen(true)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0F172A] px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+                    >
+                      <Combine className="h-3.5 w-3.5" />
+                      Merge Selected ({checkedIds.length})
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="overflow-auto">
                 <table className="w-full border-collapse text-left text-sm">
                   <thead className="sticky top-0 z-10 border-b border-slate-200 bg-[#F8FAFC] text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                      <th className="px-4 py-3">Vendor</th>
-                      <th className="px-4 py-3">Date</th>
+                      <th className="w-9 px-3 py-3">
+                        <span className="sr-only">Select</span>
+                      </th>
+                      <th className="px-3 py-3">Vendor</th>
+                      <th className="px-3 py-3">Date</th>
                       <th className="px-4 py-3 text-right">Amount</th>
                     </tr>
                   </thead>
@@ -414,7 +502,7 @@ export const InvoiceMasterDetail: React.FC = () => {
                     {filteredInvoices.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={3}
+                          colSpan={4}
                           className="px-4 py-10 text-center text-xs text-slate-500"
                         >
                           No invoices match the current filters.
@@ -423,6 +511,8 @@ export const InvoiceMasterDetail: React.FC = () => {
                     ) : (
                       filteredInvoices.map((inv) => {
                         const isSelected = inv.id === selectedId;
+                        const isChecked =
+                          inv.id !== undefined && checkedIds.includes(inv.id);
                         return (
                           <tr
                             key={inv.id ?? inv.file_path}
@@ -435,7 +525,21 @@ export const InvoiceMasterDetail: React.FC = () => {
                                 : "hover:bg-slate-50"
                             }`}
                           >
-                            <td className="px-4 py-3">
+                            <td
+                              className="px-3 py-3"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() =>
+                                  inv.id !== undefined && toggleChecked(inv.id)
+                                }
+                                aria-label={`Select ${inv.vendor}`}
+                                className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300 accent-blue-600"
+                              />
+                            </td>
+                            <td className="px-3 py-3">
                               <div className="flex items-center gap-2">
                                 <span className="font-medium text-[#0F172A]">
                                   {inv.vendor}
@@ -451,13 +555,13 @@ export const InvoiceMasterDetail: React.FC = () => {
                               </div>
                               <div className="mt-0.5 text-xs text-slate-400">
                                 {inv.invoice_number
-                                  ? `#${inv.invoice_number}`
+                                  ? `#${inv.invoice_number} · ${inv.page_count}p`
                                   : `${inv.page_count} ${
                                       inv.page_count === 1 ? "page" : "pages"
                                     }`}
                               </div>
                             </td>
-                            <td className="whitespace-nowrap px-4 py-3 text-xs font-medium text-slate-600">
+                            <td className="whitespace-nowrap px-3 py-3 text-xs font-medium text-slate-600">
                               {inv.invoice_date}
                             </td>
                             <td className="whitespace-nowrap px-4 py-3 text-right font-semibold tabular-nums text-[#0F172A]">
@@ -499,6 +603,14 @@ export const InvoiceMasterDetail: React.FC = () => {
         onClose={() => setIsVendorModalOpen(false)}
         onAddVendor={handleAddVendor}
         onDeleteVendor={handleDeleteVendor}
+      />
+
+      <MergeInvoicesModal
+        isOpen={isMergeModalOpen}
+        selectedInvoices={checkedInvoices}
+        knownCompanies={knownCompanies}
+        onClose={() => setIsMergeModalOpen(false)}
+        onConfirmMerge={handleConfirmMerge}
       />
     </div>
   );

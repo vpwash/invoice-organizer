@@ -16,19 +16,28 @@ export interface InvoiceRecord {
   created_at?: string;
 }
 
+export interface PageNumberInfo {
+  current: number;
+  total: number;
+}
+
 export interface PageAnalysis {
-  pageNumber: number; // 1-based
+  pageNumber: number; // 1-based source PDF page index
   text: string;
   ocrUsed: boolean;
+  rotationCorrection: 0 | 90 | 180 | 270; // clockwise degrees to make page upright
   vendor: string | null;
   invoiceNumber: string | null;
   invoiceDate: string | null;
   amount: number | null;
+  pageInfo: PageNumberInfo | null;
 }
 
 export interface InvoiceBoundary {
-  startPage: number; // 1-based inclusive
-  endPage: number; // 1-based inclusive
+  startPage: number; // 1-based inclusive (first page in group)
+  endPage: number; // 1-based inclusive (last page in group)
+  pageNumbers: number[]; // ordered 1-based source PDF page indices
+  pageRotations: Record<number, 0 | 90 | 180 | 270>;
   vendor: string;
   invoiceDate: string; // YYYY-MM-DD
   amount: number;

@@ -3,14 +3,14 @@ import { FileUp, Loader2, Sparkles } from "lucide-react";
 import type { ProcessingProgress } from "@/types/invoice";
 
 interface DropzoneProps {
-  onFileSelected: (file: File) => void;
+  onFilesSelected: (files: File[]) => void;
   isProcessing: boolean;
   progress: ProcessingProgress | null;
   compact?: boolean;
 }
 
 export const Dropzone: React.FC<DropzoneProps> = ({
-  onFileSelected,
+  onFilesSelected,
   isProcessing,
   progress,
   compact = false,
@@ -33,18 +33,20 @@ export const Dropzone: React.FC<DropzoneProps> = ({
     setIsDragging(false);
     if (isProcessing) return;
 
-    const file = Array.from(e.dataTransfer.files).find(
+    const pdfFiles = Array.from(e.dataTransfer.files).filter(
       (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")
     );
-    if (file) {
-      onFileSelected(file);
+    if (pdfFiles.length > 0) {
+      onFilesSelected(pdfFiles);
     }
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      onFileSelected(file);
+    const pdfFiles = Array.from(e.target.files ?? []).filter(
+      (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")
+    );
+    if (pdfFiles.length > 0) {
+      onFilesSelected(pdfFiles);
       e.target.value = "";
     }
   };
@@ -65,6 +67,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({
         <input
           ref={inputRef}
           type="file"
+          multiple
           accept="application/pdf,.pdf"
           onChange={handleInputChange}
           className="hidden"
@@ -78,7 +81,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({
           <span className="font-medium text-slate-700">
             {isProcessing && progress
               ? progress.message
-              : "Drop another batched PDF here or click to browse"}
+              : "Drop one or more PDFs here or click to browse"}
           </span>
         </div>
         {!isProcessing && (
@@ -105,6 +108,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({
       <input
         ref={inputRef}
         type="file"
+        multiple
         accept="application/pdf,.pdf"
         onChange={handleInputChange}
         className="hidden"
@@ -141,17 +145,17 @@ export const Dropzone: React.FC<DropzoneProps> = ({
       ) : (
         <>
           <h2 className="text-xl font-semibold tracking-tight text-[#0F172A]">
-            Drop your batched PDF invoices here
+            Drop your PDF invoices here
           </h2>
           <p className="mt-2 max-w-md text-sm text-slate-500">
-            Automatically extracts text (with local OCR fallback for scanned
-            pages), matches vendors, splits boundaries, and saves formatted PDFs
-            directly to your local folder.
+            Drop one or multiple PDFs at once. Automatically corrects sideways
+            pages, runs local OCR when needed, matches vendors, merges
+            multi-page invoices, and saves into company subfolders.
           </p>
           <div className="mt-6 flex items-center gap-3">
             <span className="inline-flex items-center gap-2 rounded-lg bg-[#0F172A] px-4 py-2.5 text-sm font-medium text-white shadow-sm transition-colors group-hover:bg-blue-700">
               <Sparkles className="h-4 w-4" />
-              Select Batched PDF
+              Select PDF Files
             </span>
           </div>
           <p className="mt-4 text-xs text-slate-400">

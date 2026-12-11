@@ -3,7 +3,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { readFile } from "@tauri-apps/plugin-fs";
 import Database from "@tauri-apps/plugin-sql";
 import defaultVendors from "@/config/vendors.json";
-import { formatInvoiceFilename } from "@/lib/pdfProcessor";
+import { formatInvoiceFilename, mergePdfBuffers } from "@/lib/pdfProcessor";
 import type {
   InvoiceRecord,
   SplitInvoiceOutput,
@@ -99,11 +99,100 @@ export async function saveSplitInvoice(
   outputDir: string,
   invoice: SplitInvoiceOutput
 ): Promise<InvoiceRecord> {
-  const pageCount = invoice.endPage - invoice.startPage + 1;
+  const pageCount = invoice.pageNumbers.length;
   const recognizedCompany =
     invoice.vendor && invoice.vendor !== "Unknown Vendor"
       ? invoice.vendor.trim()
       : null;
+
+  // If an invoice with the same invoice_number already exists, merge the new pages into it
+  if (invoice.invoiceNumber) {
+    const existingList = await listInvoices();
+    const match = existingList.find(
+      (rec) =>
+        rec.invoice_number &&
+        rec.invoice_number.toUpperCase() === invoice.invoiceNumber!.toUpperCase()
+    );
+    if (match) {
+      try {
+        const existingBytes = await loadLocalPdfBytes(match.file_path);
+        const combinedBytes = await mergePdfBuffers([existingBytes, invoice.bytes]);
+        const mergedPageCount = match.page_count + pageCount;
+        const mergedAmount = Math.max(match.amount, invoice.amount);
+        const mergedVendor =
+          match.vendor !== "Unknown Vendor" ? match.vendor : invoice.vendor;
+        const mergedFilename = formatInvoiceFilename(
+          match.invoice_date,
+          mergedVendor,
+          mergedAmount
+        );
+        const targetFolder =
+          mergedVendor && mergedVendor !== "Unknown Vendor"
+            ? mergedVendor.trim()
+            : null;
+
+        if (!isTauriRuntime()) {
+          const newPath = targetFolder
+            ? `${outputDir}\\${targetFolder}\\${mergedFilename}`
+            : `${outputDir}\\${mergedFilename}`;
+          memoryStore.blobs.delete(match.file_path);
+          memoryStore.blobs.set(newPath, combinedBytes);
+          const updated: InvoiceRecord = {
+            ...match,
+            vendor: mergedVendor,
+            amount: mergedAmount,
+            file_path: newPath,
+            page_count: mergedPageCount,
+            ocr_used: match.ocr_used || invoice.ocrUsed,
+          };
+          const idx = memoryStore.invoices.findIndex((i) => i.id === match.id);
+          if (idx !== -1) memoryStore.invoices[idx] = updated;
+          return updated;
+        }
+
+        const savedPath = await invoke<string>("save_invoice_pdf", {
+          outputDir,
+          vendorFolder: targetFolder,
+          filename: mergedFilename,
+          bytes: Array.from(combinedBytes),
+        });
+
+        if (savedPath !== match.file_path) {
+          await invoke<void>("delete_invoice_pdf", { filePath: match.file_path }).catch(
+            () => {}
+          );
+        }
+
+        if (match.id !== undefined) {
+          const db = await getDb();
+          await db.execute(
+            `UPDATE invoices
+             SET vendor = $1, amount = $2, file_path = $3, page_count = $4, ocr_used = $5
+             WHERE id = $6`,
+            [
+              mergedVendor,
+              mergedAmount,
+              savedPath,
+              mergedPageCount,
+              match.ocr_used || invoice.ocrUsed ? 1 : 0,
+              match.id,
+            ]
+          );
+        }
+
+        return {
+          ...match,
+          vendor: mergedVendor,
+          amount: mergedAmount,
+          file_path: savedPath,
+          page_count: mergedPageCount,
+          ocr_used: match.ocr_used || invoice.ocrUsed,
+        };
+      } catch {
+        // If existing file is missing on disk, fall through and save as a new record
+      }
+    }
+  }
 
   if (!isTauriRuntime()) {
     const filePath = recognizedCompany
@@ -482,4 +571,107 @@ export async function saveInvoiceCopy(
     sourcePath: invoice.file_path,
     destPath,
   });
+}
+
+/**
+ * Manually merges 2 or more existing invoices (in the specified order) into a single
+ * PDF saved in the chosen company subfolder, inserts the merged record into SQLite,
+ * and deletes the original individual files and records.
+ */
+export async function mergeExistingInvoices(
+  invoicesToMerge: InvoiceRecord[],
+  metadata: {
+    vendor: string;
+    invoiceDate: string;
+    amount: number;
+    invoiceNumber: string | null;
+  },
+  outputDir: string
+): Promise<InvoiceRecord> {
+  if (invoicesToMerge.length < 2) {
+    throw new Error("Select at least two invoices to merge.");
+  }
+
+  const buffers: Uint8Array[] = [];
+  for (const inv of invoicesToMerge) {
+    buffers.push(await loadLocalPdfBytes(inv.file_path));
+  }
+
+  const mergedBytes = await mergePdfBuffers(buffers);
+  const totalPages = invoicesToMerge.reduce((sum, inv) => sum + inv.page_count, 0);
+  const ocrUsed = invoicesToMerge.some((inv) => inv.ocr_used);
+  const cleanedVendor = metadata.vendor.trim() || "Unknown Vendor";
+  const recognizedCompany =
+    cleanedVendor !== "Unknown Vendor" ? cleanedVendor : null;
+  const filename = formatInvoiceFilename(
+    metadata.invoiceDate,
+    cleanedVendor,
+    metadata.amount
+  );
+
+  // Delete originals first so the merged file can cleanly take the canonical filename
+  for (const inv of invoicesToMerge) {
+    await deleteInvoice(inv);
+  }
+
+  if (!isTauriRuntime()) {
+    const filePath = recognizedCompany
+      ? `${outputDir}\\${recognizedCompany}\\${filename}`
+      : `${outputDir}\\${filename}`;
+    memoryStore.blobs.set(filePath, mergedBytes);
+    const record: InvoiceRecord = {
+      id: memoryStore.nextId++,
+      vendor: cleanedVendor,
+      invoice_date: metadata.invoiceDate,
+      amount: metadata.amount,
+      invoice_number: metadata.invoiceNumber,
+      file_path: filePath,
+      page_count: totalPages,
+      ocr_used: ocrUsed,
+      created_at: new Date().toISOString(),
+    };
+    memoryStore.invoices.unshift(record);
+    if (recognizedCompany) {
+      await upsertVendor({ name: recognizedCompany });
+    }
+    return record;
+  }
+
+  const savedPath = await invoke<string>("save_invoice_pdf", {
+    outputDir,
+    vendorFolder: recognizedCompany,
+    filename,
+    bytes: Array.from(mergedBytes),
+  });
+
+  const db = await getDb();
+  const result = await db.execute(
+    `INSERT INTO invoices (vendor, invoice_date, amount, invoice_number, file_path, page_count, ocr_used)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      cleanedVendor,
+      metadata.invoiceDate,
+      metadata.amount,
+      metadata.invoiceNumber,
+      savedPath,
+      totalPages,
+      ocrUsed ? 1 : 0,
+    ]
+  );
+
+  if (recognizedCompany) {
+    await upsertVendor({ name: recognizedCompany });
+  }
+
+  return {
+    id: result.lastInsertId,
+    vendor: cleanedVendor,
+    invoice_date: metadata.invoiceDate,
+    amount: metadata.amount,
+    invoice_number: metadata.invoiceNumber,
+    file_path: savedPath,
+    page_count: totalPages,
+    ocr_used: ocrUsed,
+    created_at: new Date().toISOString(),
+  };
 }
