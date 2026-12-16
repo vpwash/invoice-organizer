@@ -1,7 +1,179 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 use tauri_plugin_sql::{Migration, MigrationKind};
+
+const GITHUB_REPO: &str = "vpwash/invoice-organizer";
+
+#[derive(Serialize)]
+struct UpdateInfo {
+    current_version: String,
+    latest_version: String,
+    update_available: bool,
+    download_url: Option<String>,
+    release_url: String,
+    release_notes: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    html_url: String,
+    body: Option<String>,
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn parse_semver(version: &str) -> (u64, u64, u64) {
+    let cleaned = version.trim().trim_start_matches(['v', 'V']);
+    let core = cleaned.split(['-', '+']).next().unwrap_or(cleaned);
+    let mut parts = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Checks GitHub Releases for a newer version of `vpwash/invoice-organizer`.
+#[tauri::command]
+async fn check_for_update() -> Result<UpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("invoice-organizer/{current_version}"))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UpdateInfo {
+            current_version: current_version.clone(),
+            latest_version: current_version,
+            update_available: false,
+            download_url: None,
+            release_url: format!("https://github.com/{GITHUB_REPO}/releases"),
+            release_notes: String::new(),
+        });
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned status {}", resp.status()));
+    }
+
+    let release: GitHubRelease = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
+
+    let latest_clean = release.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let update_available = parse_semver(&latest_clean) > parse_semver(&current_version);
+
+    // Prefer an asset named invoice-organizer.exe, otherwise any .exe asset
+    let download_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("invoice-organizer.exe"))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.to_lowercase().ends_with(".exe"))
+        })
+        .map(|a| a.browser_download_url.clone());
+
+    Ok(UpdateInfo {
+        current_version,
+        latest_version: latest_clean,
+        update_available: update_available && download_url.is_some(),
+        download_url,
+        release_url: release.html_url,
+        release_notes: release.body.unwrap_or_default(),
+    })
+}
+
+/// Downloads the new portable `.exe` from GitHub, swaps it with the running `.exe`,
+/// and relaunches the application in place (keeping all local data portable).
+#[tauri::command]
+async fn install_portable_update(
+    app: tauri::AppHandle,
+    download_url: String,
+) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate running executable: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Failed to resolve executable directory".to_string())?;
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Failed to resolve executable filename".to_string())?;
+
+    let new_exe_path = exe_dir.join(format!("{exe_name}.new"));
+    let old_exe_path = exe_dir.join(format!("{exe_name}.old"));
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("invoice-organizer/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let resp = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download update: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download failed with status {}", resp.status()));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read downloaded update: {e}"))?;
+
+    // Verify PE header ("MZ") so we never overwrite the binary with an error page
+    if bytes.len() < 1024 || &bytes[0..2] != b"MZ" {
+        return Err("Downloaded file is not a valid Windows executable.".to_string());
+    }
+
+    fs::write(&new_exe_path, &bytes)
+        .map_err(|e| format!("Failed to write update file '{}': {e}", new_exe_path.display()))?;
+
+    if old_exe_path.exists() {
+        let _ = fs::remove_file(&old_exe_path);
+    }
+
+    // Windows allows renaming a running .exe; swap old -> .old and .new -> current
+    fs::rename(&current_exe, &old_exe_path)
+        .map_err(|e| format!("Failed to stage current executable: {e}"))?;
+
+    if let Err(e) = fs::rename(&new_exe_path, &current_exe) {
+        // Roll back so the app stays intact
+        let _ = fs::rename(&old_exe_path, &current_exe);
+        return Err(format!("Failed to install updated executable: {e}"));
+    }
+
+    std::process::Command::new(&current_exe)
+        .spawn()
+        .map_err(|e| format!("Updated successfully, but failed to relaunch: {e}"))?;
+
+    app.exit(0);
+    Ok(())
+}
 
 /// Returns the default local directory where split invoice PDFs are stored.
 /// In portable mode, prefers an `invoices` folder next to the executable if writable,
@@ -284,6 +456,21 @@ pub fn run() {
     ];
 
     tauri::Builder::default()
+        .setup(|_| {
+            // Clean up leftover `.exe.old` from a previous portable self-update
+            if let Ok(current_exe) = std::env::current_exe() {
+                if let (Some(dir), Some(name)) = (
+                    current_exe.parent(),
+                    current_exe.file_name().and_then(|n| n.to_str()),
+                ) {
+                    let old_exe = dir.join(format!("{name}.old"));
+                    if old_exe.exists() {
+                        let _ = fs::remove_file(old_exe);
+                    }
+                }
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(
@@ -300,7 +487,9 @@ pub fn run() {
             copy_invoice_pdf,
             get_vendors_json_path,
             read_vendors_json,
-            write_vendors_json
+            write_vendors_json,
+            check_for_update,
+            install_portable_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

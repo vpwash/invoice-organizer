@@ -7,6 +7,7 @@ import { formatInvoiceFilename, mergePdfBuffers } from "@/lib/pdfProcessor";
 import type {
   InvoiceRecord,
   SplitInvoiceOutput,
+  UpdateInfo,
   VendorConfig,
 } from "@/types/invoice";
 
@@ -252,66 +253,116 @@ export async function saveSplitInvoice(
 }
 
 /**
- * Updates an invoice's company name, automatically creates the company's subfolder under
- * `outputDir`, moves & renames the PDF into that subfolder, and updates SQLite.
+ * Updates an invoice's metadata (company, date, amount, invoice number), automatically
+ * creates/uses the company's subfolder under `outputDir`, moves & renames the PDF to
+ * `YYYY-MM-DD_VendorName_Amount.pdf`, and updates SQLite.
  */
-export async function updateInvoiceVendor(
+export async function updateInvoiceMetadata(
   invoice: InvoiceRecord,
-  newVendor: string,
+  updates: {
+    vendor: string;
+    invoiceDate: string;
+    amount: number;
+    invoiceNumber: string | null;
+  },
   outputDir: string
 ): Promise<InvoiceRecord> {
-  const cleanedVendor = newVendor.trim();
-  if (!cleanedVendor) {
-    throw new Error("Company name cannot be empty.");
-  }
+  const cleanedVendor = updates.vendor.trim() || "Unknown Vendor";
+  const cleanedDate = /^\d{4}-\d{2}-\d{2}$/.test(updates.invoiceDate)
+    ? updates.invoiceDate
+    : invoice.invoice_date;
+  const cleanedAmount = Number.isFinite(updates.amount)
+    ? Math.max(0, updates.amount)
+    : invoice.amount;
+  const cleanedInvNum = updates.invoiceNumber?.trim() || null;
 
   const newFilename = formatInvoiceFilename(
-    invoice.invoice_date,
+    cleanedDate,
     cleanedVendor,
-    invoice.amount
+    cleanedAmount
   );
+  const targetFolder =
+    cleanedVendor !== "Unknown Vendor" ? cleanedVendor : "";
 
   if (!isTauriRuntime()) {
-    const newPath = `${outputDir}\\${cleanedVendor}\\${newFilename}`;
+    const newPath = targetFolder
+      ? `${outputDir}\\${targetFolder}\\${newFilename}`
+      : `${outputDir}\\${newFilename}`;
     const existingBytes = memoryStore.blobs.get(invoice.file_path);
-    if (existingBytes) {
+    if (existingBytes && newPath !== invoice.file_path) {
       memoryStore.blobs.delete(invoice.file_path);
       memoryStore.blobs.set(newPath, existingBytes);
     }
     const updated: InvoiceRecord = {
       ...invoice,
       vendor: cleanedVendor,
+      invoice_date: cleanedDate,
+      amount: cleanedAmount,
+      invoice_number: cleanedInvNum,
       file_path: newPath,
     };
     const idx = memoryStore.invoices.findIndex((i) => i.id === invoice.id);
     if (idx !== -1) memoryStore.invoices[idx] = updated;
-    await upsertVendor({ name: cleanedVendor });
+    if (targetFolder) {
+      await upsertVendor({ name: cleanedVendor });
+    }
     return updated;
   }
 
   const movedPath = await invoke<string>("move_invoice_pdf", {
     currentPath: invoice.file_path,
     outputDir,
-    vendorFolder: cleanedVendor,
+    vendorFolder: targetFolder,
     newFilename,
   });
 
   if (invoice.id !== undefined) {
     const db = await getDb();
     await db.execute(
-      `UPDATE invoices SET vendor = $1, file_path = $2 WHERE id = $3`,
-      [cleanedVendor, movedPath, invoice.id]
+      `UPDATE invoices
+       SET vendor = $1, invoice_date = $2, amount = $3, invoice_number = $4, file_path = $5
+       WHERE id = $6`,
+      [
+        cleanedVendor,
+        cleanedDate,
+        cleanedAmount,
+        cleanedInvNum,
+        movedPath,
+        invoice.id,
+      ]
     );
   }
 
   // Remember this company in SQLite + vendors.json so future PDFs auto-recognize it
-  await upsertVendor({ name: cleanedVendor });
+  if (targetFolder) {
+    await upsertVendor({ name: cleanedVendor });
+  }
 
   return {
     ...invoice,
     vendor: cleanedVendor,
+    invoice_date: cleanedDate,
+    amount: cleanedAmount,
+    invoice_number: cleanedInvNum,
     file_path: movedPath,
   };
+}
+
+export async function updateInvoiceVendor(
+  invoice: InvoiceRecord,
+  newVendor: string,
+  outputDir: string
+): Promise<InvoiceRecord> {
+  return updateInvoiceMetadata(
+    invoice,
+    {
+      vendor: newVendor,
+      invoiceDate: invoice.invoice_date,
+      amount: invoice.amount,
+      invoiceNumber: invoice.invoice_number,
+    },
+    outputDir
+  );
 }
 
 /**
@@ -674,4 +725,29 @@ export async function mergeExistingInvoices(
     ocr_used: ocrUsed,
     created_at: new Date().toISOString(),
   };
+}
+
+/**
+ * Checks GitHub Releases (vpwash/invoice-organizer) for a newer portable .exe.
+ */
+export async function checkForUpdate(): Promise<UpdateInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: "1.1.0",
+      latest_version: "1.1.0",
+      update_available: false,
+      download_url: null,
+      release_url: "https://github.com/vpwash/invoice-organizer/releases",
+      release_notes: "",
+    };
+  }
+  return invoke<UpdateInfo>("check_for_update");
+}
+
+/**
+ * Downloads the new portable .exe, swaps it in place, and relaunches the app.
+ */
+export async function installPortableUpdate(downloadUrl: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("install_portable_update", { downloadUrl });
 }

@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  ArrowDownCircle,
   Building2,
   Calendar,
   Combine,
   DollarSign,
   FileStack,
   FolderOpen,
+  Loader2,
+  RefreshCw,
   ScanText,
   Search,
   SlidersHorizontal,
@@ -16,22 +19,25 @@ import { PdfPreviewPane } from "@/components/PdfPreviewPane";
 import { VendorManagerModal } from "@/components/VendorManagerModal";
 import { processBatchedPdf } from "@/lib/pdfProcessor";
 import {
+  checkForUpdate,
   chooseOutputDirectory,
   deleteInvoice,
   deleteVendor,
   getDefaultOutputDirectory,
+  installPortableUpdate,
   listInvoices,
   loadVendors,
   mergeExistingInvoices,
   saveInvoiceCopy,
   saveSplitInvoice,
-  updateInvoiceVendor,
+  updateInvoiceMetadata,
   upsertVendor,
 } from "@/lib/storage";
 import type {
   InvoiceFilters,
   InvoiceRecord,
   ProcessingProgress,
+  UpdateInfo,
   VendorConfig,
 } from "@/types/invoice";
 
@@ -53,6 +59,11 @@ export const InvoiceMasterDetail: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState<ProcessingProgress | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [upToDateNotice, setUpToDateNotice] = useState(false);
 
   const [filters, setFilters] = useState<InvoiceFilters>({
     search: "",
@@ -85,7 +96,52 @@ export const InvoiceMasterDetail: React.FC = () => {
       }
     }
     init();
+
+    // Silently check GitHub Releases for a newer portable version on startup
+    checkForUpdate()
+      .then((info) => {
+        if (info.update_available) setUpdateInfo(info);
+      })
+      .catch(() => {
+        // Offline or GitHub unreachable — stay quiet on startup
+      });
   }, []);
+
+  const handleManualUpdateCheck = async () => {
+    setCheckingUpdate(true);
+    setUpToDateNotice(false);
+    setErrorBanner(null);
+    try {
+      const info = await checkForUpdate();
+      if (info.update_available) {
+        setUpdateInfo(info);
+      } else {
+        setUpdateInfo(null);
+        setUpToDateNotice(true);
+        setTimeout(() => setUpToDateNotice(false), 3000);
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Failed to check for updates."
+      );
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.download_url || installingUpdate) return;
+    setInstallingUpdate(true);
+    setErrorBanner(null);
+    try {
+      await installPortableUpdate(updateInfo.download_url);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Failed to install update."
+      );
+      setInstallingUpdate(false);
+    }
+  };
 
   const knownCompanies = useMemo(() => {
     const set = new Set<string>(vendors.map((v) => v.name));
@@ -185,13 +241,18 @@ export const InvoiceMasterDetail: React.FC = () => {
     }
   };
 
-  const handleChangeCompany = async (
+  const handleUpdateInvoice = async (
     invoice: InvoiceRecord,
-    newCompany: string
+    updates: {
+      vendor: string;
+      invoiceDate: string;
+      amount: number;
+      invoiceNumber: string | null;
+    }
   ) => {
     setErrorBanner(null);
     const targetDir = outputDir || (await getDefaultOutputDirectory());
-    const updated = await updateInvoiceVendor(invoice, newCompany, targetDir);
+    const updated = await updateInvoiceMetadata(invoice, updates, targetDir);
     setInvoices((prev) =>
       prev.map((item) => (item.id === updated.id ? updated : item))
     );
@@ -328,11 +389,62 @@ export const InvoiceMasterDetail: React.FC = () => {
             <span className="truncate">{outputDir || "Choose output folder"}</span>
           </button>
 
+          <button
+            type="button"
+            onClick={handleManualUpdateCheck}
+            disabled={checkingUpdate}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 hover:text-[#0F172A] disabled:opacity-50"
+            title="Check GitHub Releases for a newer version"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin text-blue-600" : "text-slate-400"}`}
+            />
+            {upToDateNotice ? "Up to date" : "Updates"}
+          </button>
+
           <div className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700">
             {invoices.length} {invoices.length === 1 ? "Invoice" : "Invoices"}
           </div>
         </div>
       </header>
+
+      {updateInfo?.update_available && (
+        <div className="mx-6 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-950">
+          <div className="flex items-center gap-2">
+            <ArrowDownCircle className="h-4 w-4 shrink-0 text-blue-600" />
+            <span>
+              <strong>Version {updateInfo.latest_version}</strong> is available
+              on GitHub{" "}
+              <span className="text-xs text-blue-700">
+                (current: v{updateInfo.current_version})
+              </span>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleInstallUpdate}
+              disabled={installingUpdate}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
+            >
+              {installingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ArrowDownCircle className="h-3.5 w-3.5" />
+              )}
+              {installingUpdate ? "Updating & Restarting..." : "Update & Restart"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateInfo(null)}
+              disabled={installingUpdate}
+              className="text-xs font-medium text-blue-700 hover:underline"
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
 
       {errorBanner && (
         <div className="mx-6 mt-4 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
@@ -588,7 +700,7 @@ export const InvoiceMasterDetail: React.FC = () => {
             <PdfPreviewPane
               invoice={selectedInvoice}
               knownCompanies={knownCompanies}
-              onChangeCompany={handleChangeCompany}
+              onUpdateInvoice={handleUpdateInvoice}
               onDeleteInvoice={handleDeleteInvoice}
               onSaveInvoice={handleSaveInvoice}
             />

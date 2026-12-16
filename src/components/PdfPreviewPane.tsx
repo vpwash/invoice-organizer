@@ -2,11 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import {
   Building2,
+  Calendar,
   Check,
   ChevronLeft,
   ChevronRight,
+  DollarSign,
   Download,
   FileText,
+  Hash,
   Loader2,
   Printer,
   Trash2,
@@ -21,7 +24,15 @@ const CUSTOM_COMPANY_VALUE = "__custom__";
 interface PdfPreviewPaneProps {
   invoice: InvoiceRecord | null;
   knownCompanies: string[];
-  onChangeCompany: (invoice: InvoiceRecord, newCompany: string) => Promise<void>;
+  onUpdateInvoice: (
+    invoice: InvoiceRecord,
+    updates: {
+      vendor: string;
+      invoiceDate: string;
+      amount: number;
+      invoiceNumber: string | null;
+    }
+  ) => Promise<void>;
   onDeleteInvoice: (invoice: InvoiceRecord) => Promise<void>;
   onSaveInvoice: (invoice: InvoiceRecord) => Promise<string | null>;
 }
@@ -29,7 +40,7 @@ interface PdfPreviewPaneProps {
 export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
   invoice,
   knownCompanies,
-  onChangeCompany,
+  onUpdateInvoice,
   onDeleteInvoice,
   onSaveInvoice,
 }) => {
@@ -43,7 +54,10 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
 
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [customCompany, setCustomCompany] = useState<string>("");
-  const [savingCompany, setSavingCompany] = useState(false);
+  const [editDate, setEditDate] = useState<string>("");
+  const [editAmount, setEditAmount] = useState<string>("");
+  const [editInvoiceNumber, setEditInvoiceNumber] = useState<string>("");
+  const [savingMeta, setSavingMeta] = useState(false);
 
   const [isPrinting, setIsPrinting] = useState(false);
   const [isSavingCopy, setIsSavingCopy] = useState(false);
@@ -51,13 +65,16 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  // Sync company dropdown and reset action states whenever the active invoice changes
+  // Sync metadata fields and reset action states whenever the active invoice changes
   useEffect(() => {
     setConfirmingDelete(false);
     setSavedNotice(false);
     if (!invoice) {
       setSelectedOption("");
       setCustomCompany("");
+      setEditDate("");
+      setEditAmount("");
+      setEditInvoiceNumber("");
       return;
     }
     if (knownCompanies.includes(invoice.vendor)) {
@@ -70,7 +87,17 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
       setSelectedOption(CUSTOM_COMPANY_VALUE);
       setCustomCompany(invoice.vendor);
     }
-  }, [invoice?.id, invoice?.vendor, knownCompanies]);
+    setEditDate(invoice.invoice_date);
+    setEditAmount(invoice.amount.toFixed(2));
+    setEditInvoiceNumber(invoice.invoice_number ?? "");
+  }, [
+    invoice?.id,
+    invoice?.vendor,
+    invoice?.invoice_date,
+    invoice?.amount,
+    invoice?.invoice_number,
+    knownCompanies,
+  ]);
 
   const handlePrint = async () => {
     if (!pdfDoc || isPrinting) return;
@@ -192,27 +219,36 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
 
   const effectiveCompany =
     selectedOption === CUSTOM_COMPANY_VALUE
-      ? customCompany.trim()
+      ? customCompany.trim() || invoice?.vendor || "Unknown Vendor"
       : selectedOption.trim();
 
-  const isCompanyDirty =
+  const parsedAmount = parseFloat(editAmount);
+  const isMetaDirty =
     Boolean(invoice) &&
-    effectiveCompany.length > 0 &&
-    effectiveCompany !== invoice?.vendor;
+    (effectiveCompany !== invoice!.vendor ||
+      editDate !== invoice!.invoice_date ||
+      (Number.isFinite(parsedAmount) &&
+        Math.abs(parsedAmount - invoice!.amount) > 0.001) ||
+      editInvoiceNumber.trim() !== (invoice!.invoice_number ?? ""));
 
-  const handleSaveCompany = async (e: React.FormEvent) => {
+  const handleSaveMetadata = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!invoice || !isCompanyDirty) return;
-    setSavingCompany(true);
+    if (!invoice || !isMetaDirty) return;
+    setSavingMeta(true);
     setError(null);
     try {
-      await onChangeCompany(invoice, effectiveCompany);
+      await onUpdateInvoice(invoice, {
+        vendor: effectiveCompany,
+        invoiceDate: editDate || invoice.invoice_date,
+        amount: Number.isFinite(parsedAmount) ? parsedAmount : invoice.amount,
+        invoiceNumber: editInvoiceNumber.trim() || null,
+      });
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Failed to update company name."
+        err instanceof Error ? err.message : "Failed to update invoice details."
       );
     } finally {
-      setSavingCompany(false);
+      setSavingMeta(false);
     }
   };
 
@@ -458,28 +494,27 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
           </div>
         </div>
 
-        {/* Company Assignment Bar */}
+        {/* Invoice Metadata & Filename Editor Bar */}
         <form
-          onSubmit={handleSaveCompany}
+          onSubmit={handleSaveMetadata}
           className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5"
         >
-          <span className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-            <Building2 className="h-3.5 w-3.5 text-slate-400" />
-            Company:
-          </span>
-
-          <select
-            value={selectedOption}
-            onChange={(e) => setSelectedOption(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-[#F8FAFC] px-2.5 py-1 text-xs font-medium text-[#0F172A] focus:border-blue-500 focus:bg-white focus:outline-none"
-          >
-            {knownCompanies.map((company) => (
-              <option key={company} value={company}>
-                {company}
-              </option>
-            ))}
-            <option value={CUSTOM_COMPANY_VALUE}>+ Custom company...</option>
-          </select>
+          <div className="flex items-center gap-1.5">
+            <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <select
+              value={selectedOption}
+              onChange={(e) => setSelectedOption(e.target.value)}
+              aria-label="Company name"
+              className="rounded-lg border border-slate-200 bg-[#F8FAFC] px-2 py-1 text-xs font-medium text-[#0F172A] focus:border-blue-500 focus:bg-white focus:outline-none"
+            >
+              {knownCompanies.map((company) => (
+                <option key={company} value={company}>
+                  {company}
+                </option>
+              ))}
+              <option value={CUSTOM_COMPANY_VALUE}>+ Custom company...</option>
+            </select>
+          </div>
 
           {selectedOption === CUSTOM_COMPANY_VALUE && (
             <input
@@ -487,22 +522,56 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
               value={customCompany}
               onChange={(e) => setCustomCompany(e.target.value)}
               placeholder="Enter company name..."
-              className="min-w-[180px] flex-1 rounded-lg border border-slate-200 bg-[#F8FAFC] px-2.5 py-1 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
+              className="w-40 rounded-lg border border-slate-200 bg-[#F8FAFC] px-2 py-1 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
             />
           )}
 
+          <label className="flex items-center gap-1" title="Invoice Date">
+            <Calendar className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <input
+              type="date"
+              value={editDate}
+              onChange={(e) => setEditDate(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-[#F8FAFC] px-2 py-1 text-xs text-[#0F172A] focus:border-blue-500 focus:bg-white focus:outline-none"
+            />
+          </label>
+
+          <label className="flex items-center gap-1" title="Invoice Amount">
+            <DollarSign className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={editAmount}
+              onChange={(e) => setEditAmount(e.target.value)}
+              placeholder="0.00"
+              className="w-24 rounded-lg border border-slate-200 bg-[#F8FAFC] px-2 py-1 text-xs tabular-nums text-[#0F172A] focus:border-blue-500 focus:bg-white focus:outline-none"
+            />
+          </label>
+
+          <label className="flex items-center gap-1" title="Invoice Number">
+            <Hash className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <input
+              type="text"
+              value={editInvoiceNumber}
+              onChange={(e) => setEditInvoiceNumber(e.target.value)}
+              placeholder="Invoice #"
+              className="w-28 rounded-lg border border-slate-200 bg-[#F8FAFC] px-2 py-1 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
+            />
+          </label>
+
           <button
             type="submit"
-            disabled={!isCompanyDirty || savingCompany}
+            disabled={!isMetaDirty || savingMeta}
             className="inline-flex items-center gap-1 rounded-lg bg-[#0F172A] px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
-            title="Update company name and move PDF into its company subfolder"
+            title="Update details, rename PDF file, and move into company subfolder"
           >
-            {savingCompany ? (
+            {savingMeta ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Check className="h-3.5 w-3.5" />
             )}
-            Apply &amp; Move
+            Apply &amp; Rename
           </button>
         </form>
       </div>
