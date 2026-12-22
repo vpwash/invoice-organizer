@@ -6,6 +6,9 @@ import defaultVendors from "@/config/vendors.json";
 import { formatInvoiceFilename, mergePdfBuffers } from "@/lib/pdfProcessor";
 import type {
   InvoiceRecord,
+  ScannerDevice,
+  ScanOptions,
+  ScanResult,
   SplitInvoiceOutput,
   UpdateInfo,
   VendorConfig,
@@ -98,7 +101,8 @@ export async function chooseOutputDirectory(): Promise<string | null> {
  */
 export async function saveSplitInvoice(
   outputDir: string,
-  invoice: SplitInvoiceOutput
+  invoice: SplitInvoiceOutput,
+  options?: { skipDuplicateMerge?: boolean }
 ): Promise<InvoiceRecord> {
   const pageCount = invoice.pageNumbers.length;
   const recognizedCompany =
@@ -107,7 +111,7 @@ export async function saveSplitInvoice(
       : null;
 
   // If an invoice with the same invoice_number already exists, merge the new pages into it
-  if (invoice.invoiceNumber) {
+  if (invoice.invoiceNumber && !options?.skipDuplicateMerge) {
     const existingList = await listInvoices();
     const match = existingList.find(
       (rec) =>
@@ -196,9 +200,18 @@ export async function saveSplitInvoice(
   }
 
   if (!isTauriRuntime()) {
-    const filePath = recognizedCompany
-      ? `${outputDir}\\${recognizedCompany}\\${invoice.filename}`
-      : `${outputDir}\\${invoice.filename}`;
+    const baseDir = recognizedCompany
+      ? `${outputDir}\\${recognizedCompany}`
+      : outputDir;
+    let filePath = `${baseDir}\\${invoice.filename}`;
+    if (memoryStore.blobs.has(filePath)) {
+      const stem = invoice.filename.replace(/\.pdf$/i, "");
+      let suffix = 2;
+      while (memoryStore.blobs.has(`${baseDir}\\${stem}_${suffix}.pdf`)) {
+        suffix += 1;
+      }
+      filePath = `${baseDir}\\${stem}_${suffix}.pdf`;
+    }
     memoryStore.blobs.set(filePath, invoice.bytes);
     const record: InvoiceRecord = {
       id: memoryStore.nextId++,
@@ -733,8 +746,8 @@ export async function mergeExistingInvoices(
 export async function checkForUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
-      current_version: "1.1.0",
-      latest_version: "1.1.0",
+      current_version: "1.3.0",
+      latest_version: "1.3.0",
       update_available: false,
       download_url: null,
       release_url: "https://github.com/vpwash/invoice-organizer/releases",
@@ -751,3 +764,113 @@ export async function installPortableUpdate(downloadUrl: string): Promise<void> 
   if (!isTauriRuntime()) return;
   await invoke<void>("install_portable_update", { downloadUrl });
 }
+
+/**
+ * Splits an existing invoice record into multiple separate invoice PDFs and records.
+ * Saves all new split invoices first before optionally removing the original invoice.
+ */
+export async function splitExistingInvoice(
+  original: InvoiceRecord,
+  splitOutputs: SplitInvoiceOutput[],
+  outputDir: string,
+  replaceOriginal: boolean
+): Promise<InvoiceRecord[]> {
+  if (splitOutputs.length === 0) {
+    throw new Error("Define at least one output PDF before splitting.");
+  }
+
+  const created: InvoiceRecord[] = [];
+  for (const split of splitOutputs) {
+    const rec = await saveSplitInvoice(outputDir, split, {
+      skipDuplicateMerge: true,
+    });
+    created.push(rec);
+    if (split.vendor && split.vendor !== "Unknown Vendor") {
+      await upsertVendor({ name: split.vendor });
+    }
+  }
+
+  if (replaceOriginal) {
+    await deleteInvoice(original);
+  }
+
+  return created;
+}
+
+/**
+ * Exports standalone split PDFs directly to a user-chosen folder on disk (or triggers
+ * browser file downloads when running outside Tauri).
+ */
+export async function exportSplitPdfsToFolder(
+  files: Array<{ filename: string; bytes: Uint8Array }>
+): Promise<{ folder: string | null; savedPaths: string[] }> {
+  if (files.length === 0) {
+    return { folder: null, savedPaths: [] };
+  }
+
+  if (!isTauriRuntime()) {
+    const savedPaths: string[] = [];
+    for (const file of files) {
+      const safeName = file.filename.toLowerCase().endsWith(".pdf")
+        ? file.filename
+        : `${file.filename}.pdf`;
+      const blob = new Blob([file.bytes.slice().buffer as ArrayBuffer], {
+        type: "application/pdf",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = safeName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      savedPaths.push(safeName);
+    }
+    return { folder: "Downloads", savedPaths };
+  }
+
+  const chosenDir = await open({
+    directory: true,
+    multiple: false,
+    title: "Select Folder to Save Split PDFs",
+  });
+  if (typeof chosenDir !== "string" || !chosenDir) {
+    return { folder: null, savedPaths: [] };
+  }
+
+  const savedPaths: string[] = [];
+  for (const file of files) {
+    const savedPath = await invoke<string>("save_pdf_to_dir", {
+      outputDir: chosenDir,
+      filename: file.filename,
+      bytes: Array.from(file.bytes),
+    });
+    savedPaths.push(savedPath);
+  }
+
+  return { folder: chosenDir, savedPaths };
+}
+
+/**
+ * Lists connected Windows WIA scanners (flatbed / ADF).
+ */
+export async function listScanners(): Promise<ScannerDevice[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<ScannerDevice[]>("list_scanners");
+}
+
+/**
+ * Acquires one or more page images from a connected Windows WIA scanner.
+ */
+export async function scanDocuments(options: ScanOptions): Promise<ScanResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Physical Windows WIA scanning requires the desktop app on Windows. Use 'Import Image Files' below to test OCR PDF conversion here."
+    );
+  }
+  return invoke<ScanResult>("scan_documents", { options });
+}
+

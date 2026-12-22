@@ -12,6 +12,7 @@ import {
   Hash,
   Loader2,
   Printer,
+  Scissors,
   Trash2,
   ZoomIn,
   ZoomOut,
@@ -35,6 +36,7 @@ interface PdfPreviewPaneProps {
   ) => Promise<void>;
   onDeleteInvoice: (invoice: InvoiceRecord) => Promise<void>;
   onSaveInvoice: (invoice: InvoiceRecord) => Promise<string | null>;
+  onSplitInvoice?: (invoice: InvoiceRecord) => void;
 }
 
 export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
@@ -43,6 +45,7 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
   onUpdateInvoice,
   onDeleteInvoice,
   onSaveInvoice,
+  onSplitInvoice,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -394,6 +397,24 @@ export const PdfPreviewPane: React.FC<PdfPreviewPaneProps> = ({
               )}
               {savedNotice ? "Saved" : "Save"}
             </button>
+
+            {/* Split Multi-Page Invoice PDF */}
+            {onSplitInvoice && (
+              <button
+                type="button"
+                onClick={() => onSplitInvoice(invoice)}
+                disabled={!pdfDoc || numPages < 2}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
+                title={
+                  numPages < 2
+                    ? "Only multi-page PDFs (2+ pages) can be split"
+                    : "Split this multi-page invoice into separate PDFs"
+                }
+              >
+                <Scissors className="h-3.5 w-3.5" />
+                Split
+              </button>
+            )}
 
             {/* Print Single Invoice */}
             <button

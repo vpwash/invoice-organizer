@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { FileUp, Loader2, Sparkles } from "lucide-react";
+import { FileUp, Loader2, ScanLine, Scissors, Sparkles } from "lucide-react";
 import type { ProcessingProgress } from "@/types/invoice";
 
 interface DropzoneProps {
@@ -7,6 +7,8 @@ interface DropzoneProps {
   isProcessing: boolean;
   progress: ProcessingProgress | null;
   compact?: boolean;
+  onOpenScan?: () => void;
+  onOpenSplit?: () => void;
 }
 
 export const Dropzone: React.FC<DropzoneProps> = ({
@@ -14,6 +16,8 @@ export const Dropzone: React.FC<DropzoneProps> = ({
   isProcessing,
   progress,
   compact = false,
+  onOpenScan,
+  onOpenSplit,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -152,11 +156,37 @@ export const Dropzone: React.FC<DropzoneProps> = ({
             pages, runs local OCR when needed, matches vendors, merges
             multi-page invoices, and saves into company subfolders.
           </p>
-          <div className="mt-6 flex items-center gap-3">
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
             <span className="inline-flex items-center gap-2 rounded-lg bg-[#0F172A] px-4 py-2.5 text-sm font-medium text-white shadow-sm transition-colors group-hover:bg-blue-700">
               <Sparkles className="h-4 w-4" />
               Select PDF Files
             </span>
+            {onOpenScan && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenScan();
+                }}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+              >
+                <ScanLine className="h-4 w-4" />
+                Scan Document
+              </button>
+            )}
+            {onOpenSplit && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSplit();
+                }}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+              >
+                <Scissors className="h-4 w-4" />
+                Split PDF
+              </button>
+            )}
           </div>
           <p className="mt-4 text-xs text-slate-400">
             100% local-first processing &bull; Files never leave your machine

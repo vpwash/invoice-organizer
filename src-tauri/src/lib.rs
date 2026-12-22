@@ -1,3 +1,5 @@
+mod scanner;
+
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -309,6 +311,39 @@ fn copy_invoice_pdf(source_path: String, dest_path: String) -> Result<String, St
     Ok(dest_path)
 }
 
+/// Saves arbitrary PDF bytes directly into a user-chosen folder with a sanitized unique filename.
+#[tauri::command]
+fn save_pdf_to_dir(
+    output_dir: String,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let target_dir = Path::new(&output_dir);
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Failed to create directory '{}': {e}", target_dir.display()))?;
+    let safe_name = sanitize_filename(&filename);
+    let target_path = resolve_unique_path(target_dir, &safe_name);
+    fs::write(&target_path, &bytes)
+        .map_err(|e| format!("Failed to write PDF '{}': {e}", target_path.display()))?;
+    Ok(target_path.to_string_lossy().to_string())
+}
+
+/// Lists connected Windows WIA document scanners (flatbed and ADF).
+#[tauri::command]
+async fn list_scanners() -> Result<Vec<scanner::ScannerDevice>, String> {
+    tauri::async_runtime::spawn_blocking(scanner::list_scanners_sync)
+        .await
+        .map_err(|e| format!("Scanner discovery task failed: {e}"))?
+}
+
+/// Acquires one or more page images from a Windows WIA scanner (flatbed or ADF feeder).
+#[tauri::command]
+async fn scan_documents(options: scanner::ScanOptions) -> Result<scanner::ScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || scanner::scan_documents_sync(options))
+        .await
+        .map_err(|e| format!("Document scan task failed: {e}"))?
+}
+
 fn resolve_vendors_json_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
@@ -485,6 +520,9 @@ pub fn run() {
             read_invoice_pdf,
             delete_invoice_pdf,
             copy_invoice_pdf,
+            save_pdf_to_dir,
+            list_scanners,
+            scan_documents,
             get_vendors_json_path,
             read_vendors_json,
             write_vendors_json,

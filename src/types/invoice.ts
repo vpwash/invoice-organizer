@@ -73,3 +73,65 @@ export interface UpdateInfo {
   release_url: string;
   release_notes: string;
 }
+
+export interface ScannerDevice {
+  id: string;
+  name: string;
+  manufacturer: string;
+  has_feeder: boolean;
+}
+
+export type ScanSource = "auto" | "flatbed" | "feeder";
+export type ScanColorMode = "color" | "grayscale" | "bw";
+
+export interface ScanOptions {
+  device_id: string | null;
+  use_native_dialog: boolean;
+  source: ScanSource;
+  color_mode: ScanColorMode;
+  dpi: number;
+}
+
+export interface ScannedPage {
+  data_base64: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  dpi: number;
+}
+
+export interface ScanResult {
+  pages: ScannedPage[];
+  cancelled: boolean;
+  device_name: string | null;
+}
+
+export interface StagedScanPage {
+  id: string;
+  dataUrl: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  dpi: number;
+  rotation: 0 | 90 | 180 | 270;
+  label: string;
+}
+
+export interface OcrPdfProgress {
+  stage: "initializing" | "ocr" | "building" | "ingesting" | "done";
+  currentPage: number;
+  totalPages: number;
+  message: string;
+}
+
+export interface ManualSplitGroup {
+  id: string;
+  pageNumbers: number[]; // 1-based page indices in order
+  pageRotations?: Record<number, 0 | 90 | 180 | 270>;
+  filename: string;
+  vendor: string;
+  invoiceDate: string;
+  amount: number;
+  invoiceNumber: string | null;
+}
+

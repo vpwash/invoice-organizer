@@ -707,7 +707,11 @@ export async function processBatchedPdf(
   pdfBytes: Uint8Array,
   vendors: VendorConfig[] = defaultVendors,
   onProgress?: (progress: ProcessingProgress) => void,
-  overrideVendor?: string
+  overrideVendor?: string,
+  options?: {
+    precomputedPageTexts?: string[];
+    forceOcrUsed?: boolean;
+  }
 ): Promise<SplitInvoiceOutput[]> {
   onProgress?.({
     stage: "loading",
@@ -733,31 +737,39 @@ export async function processBatchedPdf(
         message: `Extracting text from page ${pageNum} of ${totalPages}...`,
       });
 
-      const page = await pdfDoc.getPage(pageNum);
-      const baseViewport = page.getViewport({ scale: 1.0 });
-      const isLandscape = baseViewport.width > baseViewport.height;
-      const textContent = await page.getTextContent();
-      const digital = extractDigitalTextAndRotation(textContent, isLandscape);
+      const precomputedText = options?.precomputedPageTexts?.[pageNum - 1];
+      let pageText: string;
+      let rotationCorrection: 0 | 90 | 180 | 270 = 0;
+      let ocrUsed = Boolean(options?.forceOcrUsed);
 
-      let pageText = digital.text;
-      let rotationCorrection: 0 | 90 | 180 | 270 = digital.rotationCorrection;
-      let ocrUsed = false;
+      if (precomputedText !== undefined) {
+        pageText = precomputedText;
+      } else {
+        const page = await pdfDoc.getPage(pageNum);
+        const baseViewport = page.getViewport({ scale: 1.0 });
+        const isLandscape = baseViewport.width > baseViewport.height;
+        const textContent = await page.getTextContent();
+        const digital = extractDigitalTextAndRotation(textContent, isLandscape);
 
-      if (pageText.length < MIN_SELECTABLE_TEXT_LENGTH) {
-        onProgress?.({
-          stage: "ocr",
-          currentPage: pageNum,
-          totalPages,
-          message: `Scanning page ${pageNum} of ${totalPages} (with auto-orientation)...`,
-        });
+        pageText = digital.text;
+        rotationCorrection = digital.rotationCorrection;
 
-        if (!ocrWorker) {
-          ocrWorker = await createWorker("eng");
+        if (pageText.length < MIN_SELECTABLE_TEXT_LENGTH) {
+          onProgress?.({
+            stage: "ocr",
+            currentPage: pageNum,
+            totalPages,
+            message: `Scanning page ${pageNum} of ${totalPages} (with auto-orientation)...`,
+          });
+
+          if (!ocrWorker) {
+            ocrWorker = await createWorker("eng");
+          }
+          const ocr = await runAutoOrientedOcr(page, ocrWorker);
+          pageText = ocr.text;
+          rotationCorrection = ocr.rotationCorrection;
+          ocrUsed = true;
         }
-        const ocr = await runAutoOrientedOcr(page, ocrWorker);
-        pageText = ocr.text;
-        rotationCorrection = ocr.rotationCorrection;
-        ocrUsed = true;
       }
 
       pageAnalyses.push({

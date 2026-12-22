@@ -3,19 +3,24 @@ import {
   ArrowDownCircle,
   Building2,
   Calendar,
+  CheckCircle2,
   Combine,
   DollarSign,
   FileStack,
   FolderOpen,
   Loader2,
   RefreshCw,
+  ScanLine,
   ScanText,
+  Scissors,
   Search,
   SlidersHorizontal,
 } from "lucide-react";
 import { Dropzone } from "@/components/Dropzone";
 import { MergeInvoicesModal } from "@/components/MergeInvoicesModal";
 import { PdfPreviewPane } from "@/components/PdfPreviewPane";
+import { ScanDocumentModal } from "@/components/ScanDocumentModal";
+import { SplitPdfModal } from "@/components/SplitPdfModal";
 import { VendorManagerModal } from "@/components/VendorManagerModal";
 import { processBatchedPdf } from "@/lib/pdfProcessor";
 import {
@@ -54,11 +59,16 @@ export const InvoiceMasterDetail: React.FC = () => {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [checkedIds, setCheckedIds] = useState<number[]>([]);
   const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
+  const [isSplitModalOpen, setIsSplitModalOpen] = useState(false);
+  const [splitTargetInvoice, setSplitTargetInvoice] =
+    useState<InvoiceRecord | null>(null);
+  const [isScanModalOpen, setIsScanModalOpen] = useState(false);
   const [outputDir, setOutputDir] = useState<string>("");
   const [batchCompanyOverride, setBatchCompanyOverride] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState<ProcessingProgress | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -331,10 +341,70 @@ export const InvoiceMasterDetail: React.FC = () => {
     }
   };
 
+  const openStandaloneSplit = () => {
+    setSplitTargetInvoice(null);
+    setIsSplitModalOpen(true);
+  };
+
+  const openInvoiceSplit = (invoice: InvoiceRecord) => {
+    setSplitTargetInvoice(invoice);
+    setIsSplitModalOpen(true);
+  };
+
+  const handleSplitComplete = async (result: {
+    createdInvoices: InvoiceRecord[];
+    exportedFolder?: string | null;
+    exportedCount?: number;
+  }) => {
+    setErrorBanner(null);
+    if (result.createdInvoices.length > 0) {
+      const [refreshed, refreshedVendors] = await Promise.all([
+        listInvoices(),
+        loadVendors(),
+      ]);
+      setInvoices(refreshed);
+      setVendors(refreshedVendors.vendors);
+      setCheckedIds([]);
+      const firstCreated = result.createdInvoices[0];
+      if (firstCreated?.id !== undefined) {
+        setSelectedId(firstCreated.id);
+      }
+      setNoticeBanner(
+        `Split into ${result.createdInvoices.length} ${
+          result.createdInvoices.length === 1 ? "invoice" : "invoices"
+        } and saved to your library.`
+      );
+    } else if (result.exportedFolder && result.exportedCount) {
+      setNoticeBanner(
+        `Exported ${result.exportedCount} split ${
+          result.exportedCount === 1 ? "PDF" : "PDFs"
+        } to ${result.exportedFolder}.`
+      );
+    }
+  };
+
+  const handleScanIngestComplete = async (savedRecords: InvoiceRecord[]) => {
+    setErrorBanner(null);
+    const [refreshed, refreshedVendors] = await Promise.all([
+      listInvoices(),
+      loadVendors(),
+    ]);
+    setInvoices(refreshed);
+    setVendors(refreshedVendors.vendors);
+    if (savedRecords[0]?.id !== undefined) {
+      setSelectedId(savedRecords[0].id);
+    }
+    setNoticeBanner(
+      `Converted scan to searchable OCR PDF and filed ${savedRecords.length} ${
+        savedRecords.length === 1 ? "invoice" : "invoices"
+      }.`
+    );
+  };
+
   return (
     <div className="flex h-screen flex-col bg-[#F8FAFC] text-[#0F172A]">
       {/* Top Application Header */}
-      <header className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-6 py-3.5">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#0F172A] text-white">
             <FileStack className="h-5 w-5" />
@@ -344,12 +414,32 @@ export const InvoiceMasterDetail: React.FC = () => {
               Invoice Organizer
             </h1>
             <p className="text-xs text-slate-500">
-              Local-first batched PDF splitter &amp; indexer
+              Local-first batched PDF splitter, scanner &amp; indexer
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setIsScanModalOpen(true)}
+            className="flex items-center gap-1.5 rounded-lg bg-[#0F172A] px-3 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-blue-700"
+            title="Scan from a Windows WIA scanner and convert to a searchable OCR PDF"
+          >
+            <ScanLine className="h-3.5 w-3.5" />
+            Scan
+          </button>
+
+          <button
+            type="button"
+            onClick={openStandaloneSplit}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+            title="Split any PDF document by pages or custom ranges"
+          >
+            <Scissors className="h-3.5 w-3.5 text-slate-500" />
+            Split PDF
+          </button>
+
           <label
             className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-slate-700"
             title="Optional: force a company name for incoming PDFs, or leave on Auto-detect"
@@ -446,6 +536,22 @@ export const InvoiceMasterDetail: React.FC = () => {
         </div>
       )}
 
+      {noticeBanner && (
+        <div className="mx-6 mt-4 flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            {noticeBanner}
+          </span>
+          <button
+            type="button"
+            onClick={() => setNoticeBanner(null)}
+            className="text-xs font-semibold underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {errorBanner && (
         <div className="mx-6 mt-4 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
           <span>{errorBanner}</span>
@@ -466,6 +572,8 @@ export const InvoiceMasterDetail: React.FC = () => {
             onFilesSelected={handleBatchedPdfs}
             isProcessing={isProcessing}
             progress={progress}
+            onOpenScan={() => setIsScanModalOpen(true)}
+            onOpenSplit={openStandaloneSplit}
           />
         </main>
       ) : (
@@ -703,6 +811,7 @@ export const InvoiceMasterDetail: React.FC = () => {
               onUpdateInvoice={handleUpdateInvoice}
               onDeleteInvoice={handleDeleteInvoice}
               onSaveInvoice={handleSaveInvoice}
+              onSplitInvoice={openInvoiceSplit}
             />
           </section>
         </main>
@@ -723,6 +832,28 @@ export const InvoiceMasterDetail: React.FC = () => {
         knownCompanies={knownCompanies}
         onClose={() => setIsMergeModalOpen(false)}
         onConfirmMerge={handleConfirmMerge}
+      />
+
+      <SplitPdfModal
+        isOpen={isSplitModalOpen}
+        invoice={splitTargetInvoice}
+        vendors={vendors}
+        outputDir={outputDir}
+        onClose={() => {
+          setIsSplitModalOpen(false);
+          setSplitTargetInvoice(null);
+        }}
+        onSplitComplete={handleSplitComplete}
+      />
+
+      <ScanDocumentModal
+        isOpen={isScanModalOpen}
+        vendors={vendors}
+        knownCompanies={knownCompanies}
+        outputDir={outputDir}
+        defaultCompanyOverride={batchCompanyOverride}
+        onClose={() => setIsScanModalOpen(false)}
+        onIngestComplete={handleScanIngestComplete}
       />
     </div>
   );
