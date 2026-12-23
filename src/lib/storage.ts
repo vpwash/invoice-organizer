@@ -747,8 +747,8 @@ export async function mergeExistingInvoices(
 export async function checkForUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
-      current_version: "1.3.1",
-      latest_version: "1.3.1",
+      current_version: "1.3.2",
+      latest_version: "1.3.2",
       update_available: false,
       download_url: null,
       release_url: "https://github.com/vpwash/invoice-organizer/releases",

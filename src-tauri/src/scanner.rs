@@ -226,17 +226,44 @@ function Try-SetClampedRes($props, $key, $desired) {
     } catch {}
 }
 
-function Reset-FullExtent($props) {
-    Try-SetProp $props '6149' 0 | Out-Null
-    Try-SetProp $props '6150' 0 | Out-Null
-    foreach ($extKey in @('6151', '6152')) {
+function Set-ExtentProp($props, $key, $desiredPx) {
+    try {
+        $p = $props.Item($key)
+        if ($null -eq $p -or $p.IsReadOnly) { return }
+        $chosen = [int]$desiredPx
+        if ($p.SubType -eq 1) {
+            if ($chosen -lt $p.SubTypeMin) { $chosen = [int]$p.SubTypeMin }
+            if ($chosen -gt $p.SubTypeMax) { $chosen = [int]$p.SubTypeMax }
+        }
         try {
-            $p = $props.Item($extKey)
-            if ($null -ne $p -and -not $p.IsReadOnly -and $p.SubType -eq 1) {
-                $p.Value = $p.SubTypeMax
+            $p.Value = $chosen
+        } catch {
+            if ($p.SubType -eq 1) {
+                $p.Value = [int]$p.SubTypeMax
             }
-        } catch {}
-    }
+        }
+    } catch {}
+}
+
+function Set-LetterExtent($deviceProps, $itemProps, $fallbackDpi) {
+    # Request US Letter (8.5" x 11") page size (WIA_PAGE_LETTER = 0) if supported
+    Try-SetProp $itemProps '3097' 0 | Out-Null
+    Try-SetProp $deviceProps '3097' 0 | Out-Null
+
+    # Read actual applied DPI after resolution clamping
+    $xRes = [int](Get-PropVal $itemProps '6147' $fallbackDpi)
+    $yRes = [int](Get-PropVal $itemProps '6148' $fallbackDpi)
+    if ($xRes -lt 50) { $xRes = $fallbackDpi }
+    if ($yRes -lt 50) { $yRes = $fallbackDpi }
+
+    $letterW = [int][Math]::Round(8.5 * $xRes)
+    $letterH = [int][Math]::Round(11.0 * $yRes)
+
+    # Reset origin to top-left (0, 0) before setting extents
+    Try-SetProp $itemProps '6149' 0 | Out-Null
+    Try-SetProp $itemProps '6150' 0 | Out-Null
+    Set-ExtentProp $itemProps '6151' $letterW
+    Set-ExtentProp $itemProps '6152' $letterH
 }
 
 function Save-WiaImage($img, $dir, $index) {
@@ -371,13 +398,13 @@ if ($useFeeder) {
     Try-SetProp $device.Properties '3096' 1 | Out-Null
 }
 
-# Configure color mode and DPI, then reset scan area to full page for the new DPI
+# Configure color mode and DPI, then set scan area to exact US Letter (8.5" x 11")
 if (-not (Try-SetProp $scanItem.Properties '6146' $intent)) {
     Try-SetProp $scanItem.Properties '4104' $dataType | Out-Null
 }
 Try-SetClampedRes $scanItem.Properties '6147' $dpi
 Try-SetClampedRes $scanItem.Properties '6148' $dpi
-Reset-FullExtent $scanItem.Properties
+Set-LetterExtent $device.Properties $scanItem.Properties $dpi
 
 $maxPages = if ($useFeeder) { 200 } else { 1 }
 for ($pageIdx = 1; $pageIdx -le $maxPages; $pageIdx++) {

@@ -305,9 +305,90 @@ async function detectImageAutoOrientation(
 }
 
 /**
- * Appends a single US Letter (8.5" x 11" = 612 x 792 pt) searchable PDF page:
- * scales the scanned image proportionally to fit centered on 8.5" x 11", then overlays
- * every recognized OCR word invisibly at its exact aligned coordinates.
+ * If a portrait scanner image is taller than 8.5:11 (e.g., an 8.5" x 14" Legal or A4 scan
+ * of an 8.5" x 11" sheet) and the excess bottom strip has no OCR words and is mostly blank
+ * white background, returns a cropped canvas trimmed to exact 8.5:11 proportions.
+ */
+function trimBlankTrailingLegalSpace(
+  canvas: HTMLCanvasElement,
+  words: OcrWordBox[]
+): { canvas: HTMLCanvasElement; owned: boolean } {
+  if (canvas.width <= 0 || canvas.height <= 0 || canvas.width > canvas.height) {
+    return { canvas, owned: false };
+  }
+
+  const idealLetterHeight = Math.round(canvas.width * (11 / 8.5));
+  if (canvas.height <= Math.round(idealLetterHeight * 1.03)) {
+    return { canvas, owned: false };
+  }
+
+  // Never crop if any OCR word extends below the 11" cutoff
+  const maxWordBottom = words.reduce(
+    (maxY, w) => Math.max(maxY, w.y + w.height),
+    0
+  );
+  if (maxWordBottom > idealLetterHeight * 1.01) {
+    return { canvas, owned: false };
+  }
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { canvas, owned: false };
+
+  // Sample pixels across the trailing excess strip to confirm it is blank background
+  const stripY = idealLetterHeight;
+  const stripH = canvas.height - stripY;
+  const imgData = ctx.getImageData(0, stripY, canvas.width, stripH).data;
+  const stepX = Math.max(1, Math.floor(canvas.width / 120));
+  const stepY = Math.max(1, Math.floor(stripH / 40));
+
+  let sampled = 0;
+  let bright = 0;
+  for (let y = 0; y < stripH; y += stepY) {
+    for (let x = 0; x < canvas.width; x += stepX) {
+      const idx = (y * canvas.width + x) * 4;
+      const lum =
+        0.299 * imgData[idx] +
+        0.587 * imgData[idx + 1] +
+        0.114 * imgData[idx + 2];
+      sampled += 1;
+      if (lum >= 215) bright += 1;
+    }
+  }
+
+  if (sampled > 0 && bright / sampled < 0.95) {
+    return { canvas, owned: false };
+  }
+
+  const cropped = document.createElement("canvas");
+  cropped.width = canvas.width;
+  cropped.height = idealLetterHeight;
+  const cctx = cropped.getContext("2d");
+  if (!cctx) {
+    cropped.width = 0;
+    cropped.height = 0;
+    return { canvas, owned: false };
+  }
+  cctx.fillStyle = "#ffffff";
+  cctx.fillRect(0, 0, cropped.width, cropped.height);
+  cctx.drawImage(
+    canvas,
+    0,
+    0,
+    cropped.width,
+    cropped.height,
+    0,
+    0,
+    cropped.width,
+    cropped.height
+  );
+
+  return { canvas: cropped, owned: true };
+}
+
+/**
+ * Appends a single US Letter (8.5" x 11" = 612 x 792 pt, or 11" x 8.5" for landscape)
+ * searchable PDF page filling the full page cleanly, with every recognized OCR word
+ * overlaid invisibly at its exact aligned coordinates.
  */
 async function appendLetterSearchablePage(
   outputPdf: PDFDocument,
@@ -315,81 +396,118 @@ async function appendLetterSearchablePage(
   words: OcrWordBox[],
   fallbackText: string
 ): Promise<void> {
-  const jpegBytes = await canvasToBytes(canvas, "image/jpeg", 0.9);
-  const embeddedImg = await outputPdf.embedJpg(jpegBytes);
-
-  const page = outputPdf.addPage([LETTER_WIDTH_PT, LETTER_HEIGHT_PT]);
-  const scale = Math.min(
-    LETTER_WIDTH_PT / canvas.width,
-    LETTER_HEIGHT_PT / canvas.height
+  const { canvas: drawCanvas, owned } = trimBlankTrailingLegalSpace(
+    canvas,
+    words
   );
-  const drawW = canvas.width * scale;
-  const drawH = canvas.height * scale;
-  const offsetX = (LETTER_WIDTH_PT - drawW) / 2;
-  const offsetY = (LETTER_HEIGHT_PT - drawH) / 2;
 
-  page.drawImage(embeddedImg, {
-    x: offsetX,
-    y: offsetY,
-    width: drawW,
-    height: drawH,
-  });
+  try {
+    const jpegBytes = await canvasToBytes(drawCanvas, "image/jpeg", 0.9);
+    const embeddedImg = await outputPdf.embedJpg(jpegBytes);
 
-  const font = await outputPdf.embedFont(StandardFonts.Helvetica);
+    const isLandscape = drawCanvas.width > drawCanvas.height;
+    const pageW = isLandscape ? LETTER_HEIGHT_PT : LETTER_WIDTH_PT;
+    const pageH = isLandscape ? LETTER_WIDTH_PT : LETTER_HEIGHT_PT;
+    const page = outputPdf.addPage([pageW, pageH]);
 
-  if (words.length > 0) {
-    for (const word of words) {
-      const clean = sanitizeWinAnsi(word.text);
-      if (!clean) continue;
+    const pageAspect = pageW / pageH;
+    const imgAspect = drawCanvas.width / drawCanvas.height;
+    const aspectDiff = Math.abs(imgAspect - pageAspect) / pageAspect;
 
-      const boxW = Math.max(2, word.width * scale);
-      const boxH = Math.max(4, word.height * scale);
-      let fontSize = Math.min(72, Math.max(4, boxH * 0.85));
-      const measured = font.widthOfTextAtSize(clean, fontSize);
-      if (measured > boxW * 1.15 && measured > 0) {
-        fontSize = Math.max(4, fontSize * (boxW / measured));
-      }
+    let drawW: number;
+    let drawH: number;
+    let offsetX: number;
+    let offsetY: number;
 
-      const x = Math.max(0, Math.min(LETTER_WIDTH_PT - 2, offsetX + word.x * scale));
-      const y = Math.max(
-        0,
-        Math.min(
-          LETTER_HEIGHT_PT - 2,
-          offsetY + (canvas.height - (word.y + word.height)) * scale
-        )
+    if (aspectDiff <= 0.12) {
+      // Standard full-page scan (Letter, A4, or minor scanner glass tolerance): fill edge-to-edge
+      drawW = pageW;
+      drawH = pageH;
+      offsetX = 0;
+      offsetY = 0;
+    } else {
+      // Non-Letter slip/receipt: fit proportionally and anchor cleanly at top-center
+      const fitScale = Math.min(
+        pageW / drawCanvas.width,
+        pageH / drawCanvas.height
       );
+      drawW = drawCanvas.width * fitScale;
+      drawH = drawCanvas.height * fitScale;
+      offsetX = (pageW - drawW) / 2;
+      offsetY = pageH - drawH;
+    }
 
-      try {
-        page.drawText(clean, {
-          x,
-          y,
-          size: fontSize,
-          font,
-          opacity: 0,
-        });
-      } catch {
-        // Skip any unencodable glyph rather than failing the whole PDF
+    const scaleX = drawW / drawCanvas.width;
+    const scaleY = drawH / drawCanvas.height;
+
+    page.drawImage(embeddedImg, {
+      x: offsetX,
+      y: offsetY,
+      width: drawW,
+      height: drawH,
+    });
+
+    const font = await outputPdf.embedFont(StandardFonts.Helvetica);
+
+    if (words.length > 0) {
+      for (const word of words) {
+        const clean = sanitizeWinAnsi(word.text);
+        if (!clean) continue;
+
+        const boxW = Math.max(2, word.width * scaleX);
+        const boxH = Math.max(4, word.height * scaleY);
+        let fontSize = Math.min(72, Math.max(4, boxH * 0.85));
+        const measured = font.widthOfTextAtSize(clean, fontSize);
+        if (measured > boxW * 1.15 && measured > 0) {
+          fontSize = Math.max(4, fontSize * (boxW / measured));
+        }
+
+        const x = Math.max(0, Math.min(pageW - 2, offsetX + word.x * scaleX));
+        const y = Math.max(
+          0,
+          Math.min(
+            pageH - 2,
+            offsetY + (drawCanvas.height - (word.y + word.height)) * scaleY
+          )
+        );
+
+        try {
+          page.drawText(clean, {
+            x,
+            y,
+            size: fontSize,
+            font,
+            opacity: 0,
+          });
+        } catch {
+          // Skip any unencodable glyph rather than failing the whole PDF
+        }
+      }
+    } else if (fallbackText.trim().length > 0) {
+      // Fallback if an OCR engine returned text without word bounding boxes
+      const lines = fallbackText.split(/\r?\n/).slice(0, 75);
+      let yCursor = pageH - 24;
+      for (const rawLine of lines) {
+        const clean = sanitizeWinAnsi(rawLine).slice(0, 140);
+        if (!clean) continue;
+        try {
+          page.drawText(clean, {
+            x: 24,
+            y: Math.max(12, yCursor),
+            size: 8,
+            font,
+            opacity: 0,
+          });
+        } catch {
+          // Ignore unencodable characters
+        }
+        yCursor -= 10;
       }
     }
-  } else if (fallbackText.trim().length > 0) {
-    // Fallback if an OCR engine returned text without word bounding boxes
-    const lines = fallbackText.split(/\r?\n/).slice(0, 75);
-    let yCursor = LETTER_HEIGHT_PT - 24;
-    for (const rawLine of lines) {
-      const clean = sanitizeWinAnsi(rawLine).slice(0, 140);
-      if (!clean) continue;
-      try {
-        page.drawText(clean, {
-          x: 24,
-          y: Math.max(12, yCursor),
-          size: 8,
-          font,
-          opacity: 0,
-        });
-      } catch {
-        // Ignore unencodable characters
-      }
-      yCursor -= 10;
+  } finally {
+    if (owned) {
+      drawCanvas.width = 0;
+      drawCanvas.height = 0;
     }
   }
 }
