@@ -12,6 +12,7 @@ import type {
   SplitInvoiceOutput,
   UpdateInfo,
   VendorConfig,
+  WindowsOcrResult,
 } from "@/types/invoice";
 
 const DB_URL = "sqlite:invoices.db";
@@ -746,8 +747,8 @@ export async function mergeExistingInvoices(
 export async function checkForUpdate(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
-      current_version: "1.3.0",
-      latest_version: "1.3.0",
+      current_version: "1.3.1",
+      latest_version: "1.3.1",
       update_available: false,
       download_url: null,
       release_url: "https://github.com/vpwash/invoice-organizer/releases",
@@ -873,4 +874,40 @@ export async function scanDocuments(options: ScanOptions): Promise<ScanResult> {
   }
   return invoke<ScanResult>("scan_documents", { options });
 }
+
+/**
+ * Runs native offline Windows 10/11 OCR (`Windows.Media.Ocr.OcrEngine`) on a base64 image.
+ */
+export async function runWindowsOcr(
+  imageBase64: string
+): Promise<WindowsOcrResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Native Windows OCR requires the Windows desktop app.");
+  }
+  return invoke<WindowsOcrResult>("windows_ocr_image", { imageBase64 });
+}
+
+/**
+ * Formats any thrown value (including plain string rejections from Tauri IPC or workers)
+ * into a readable error message.
+ */
+export function formatUnknownError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    const msg = (err as { message: string }).message.trim();
+    if (msg.length > 0) return msg;
+  }
+  return fallback;
+}
+
 

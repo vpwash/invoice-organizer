@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import Fuse from "fuse.js";
 import { degrees, PDFDocument } from "pdf-lib";
 import * as pdfjsLib from "pdfjs-dist";
@@ -11,6 +12,7 @@ import type {
   ProcessingProgress,
   SplitInvoiceOutput,
   VendorConfig,
+  WindowsOcrResult,
 } from "@/types/invoice";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -422,13 +424,18 @@ function scoreOcrQuality(text: string, confidence: number): number {
   return confidence + keywordHits * 12 + Math.min(readableWords, 40) * 0.5;
 }
 
+interface PdfOcrSession {
+  windowsOcrDisabled: boolean;
+  worker: TesseractWorker | null;
+}
+
 /**
  * Renders a PDF.js page to an offscreen canvas rotated by `extraRotation` clockwise degrees
- * and runs local Tesseract.js OCR.
+ * and runs native offline Windows OCR when available, falling back to Tesseract.js.
  */
 async function recognizePageAtRotation(
   page: pdfjsLib.PDFPageProxy,
-  worker: TesseractWorker,
+  session: PdfOcrSession,
   extraRotation: 0 | 90 | 180 | 270,
   scale: number
 ): Promise<{ text: string; confidence: number; score: number }> {
@@ -444,18 +451,51 @@ async function recognizePageAtRotation(
   }
 
   await page.render({ canvasContext: context, viewport }).promise;
+
+  let trimmed = "";
+  let confidence = 0;
+
+  const isTauri =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  if (isTauri && !session.windowsOcrDisabled) {
+    try {
+      const imageBase64 = canvas.toDataURL("image/jpeg", 0.92);
+      const winRes = await invoke<WindowsOcrResult>("windows_ocr_image", {
+        imageBase64,
+      });
+      trimmed = winRes.text.trim();
+      const readableWords = (trimmed.match(/\b[A-Za-z0-9]{2,}\b/g) || []).length;
+      confidence =
+        readableWords === 0 ? 0 : Math.min(95, 55 + Math.min(readableWords, 30) * 1.2);
+      canvas.width = 0;
+      canvas.height = 0;
+      return {
+        text: trimmed,
+        confidence,
+        score: scoreOcrQuality(trimmed, confidence),
+      };
+    } catch {
+      session.windowsOcrDisabled = true;
+    }
+  }
+
+  if (!session.worker) {
+    session.worker = await createWorker("eng");
+  }
   const {
-    data: { text, confidence },
-  } = await worker.recognize(canvas);
+    data: { text, confidence: tessConf },
+  } = await session.worker.recognize(canvas);
 
   canvas.width = 0;
   canvas.height = 0;
 
-  const trimmed = text.trim();
+  trimmed = text.trim();
+  confidence = tessConf || 0;
   return {
     text: trimmed,
-    confidence: confidence || 0,
-    score: scoreOcrQuality(trimmed, confidence || 0),
+    confidence,
+    score: scoreOcrQuality(trimmed, confidence),
   };
 }
 
@@ -466,13 +506,13 @@ async function recognizePageAtRotation(
  */
 async function runAutoOrientedOcr(
   page: pdfjsLib.PDFPageProxy,
-  worker: TesseractWorker
+  session: PdfOcrSession
 ): Promise<{ text: string; rotationCorrection: 0 | 90 | 180 | 270 }> {
   const baseViewport = page.getViewport({ scale: 1.0 });
   const isLandscape = baseViewport.width > baseViewport.height;
 
   // Try upright (0°) first at full OCR scale
-  const zeroResult = await recognizePageAtRotation(page, worker, 0, 1.8);
+  const zeroResult = await recognizePageAtRotation(page, session, 0, 1.8);
   const zeroUpper = zeroResult.text.toUpperCase();
   const zeroKeywords = INVOICE_KEYWORDS.filter((kw) =>
     zeroUpper.includes(kw)
@@ -492,14 +532,14 @@ async function runAutoOrientedOcr(
   }> = [{ rot: 0, ...zeroResult }];
 
   for (const rot of [270, 90] as const) {
-    const probe = await recognizePageAtRotation(page, worker, rot, 1.3);
+    const probe = await recognizePageAtRotation(page, session, rot, 1.3);
     candidates.push({ rot, ...probe });
   }
 
   // Also test 180° if none of 0/270/90 scored strongly
   const bestSoFar = candidates.reduce((a, b) => (b.score > a.score ? b : a));
   if (bestSoFar.confidence < 65) {
-    const probe180 = await recognizePageAtRotation(page, worker, 180, 1.3);
+    const probe180 = await recognizePageAtRotation(page, session, 180, 1.3);
     candidates.push({ rot: 180, ...probe180 });
   }
 
@@ -507,7 +547,7 @@ async function runAutoOrientedOcr(
 
   // If a rotated orientation clearly beat 0°, re-run at full 1.8x scale for crisp OCR text
   if (winner.rot !== 0 && winner.score > zeroResult.score + 10) {
-    const fullRes = await recognizePageAtRotation(page, worker, winner.rot, 1.8);
+    const fullRes = await recognizePageAtRotation(page, session, winner.rot, 1.8);
     return { text: fullRes.text, rotationCorrection: winner.rot };
   }
 
@@ -725,7 +765,10 @@ export async function processBatchedPdf(
   const pdfDoc = await loadingTask.promise;
   const totalPages = pdfDoc.numPages;
 
-  let ocrWorker: TesseractWorker | null = null;
+  const ocrSession: PdfOcrSession = {
+    windowsOcrDisabled: false,
+    worker: null,
+  };
   const pageAnalyses: PageAnalysis[] = [];
 
   try {
@@ -762,10 +805,7 @@ export async function processBatchedPdf(
             message: `Scanning page ${pageNum} of ${totalPages} (with auto-orientation)...`,
           });
 
-          if (!ocrWorker) {
-            ocrWorker = await createWorker("eng");
-          }
-          const ocr = await runAutoOrientedOcr(page, ocrWorker);
+          const ocr = await runAutoOrientedOcr(page, ocrSession);
           pageText = ocr.text;
           rotationCorrection = ocr.rotationCorrection;
           ocrUsed = true;
@@ -785,8 +825,8 @@ export async function processBatchedPdf(
       });
     }
   } finally {
-    if (ocrWorker) {
-      await ocrWorker.terminate();
+    if (ocrSession.worker) {
+      await ocrSession.worker.terminate();
     }
     await pdfDoc.destroy();
   }

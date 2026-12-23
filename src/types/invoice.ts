@@ -135,3 +135,19 @@ export interface ManualSplitGroup {
   invoiceNumber: string | null;
 }
 
+export interface OcrWordBox {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface WindowsOcrResult {
+  text: string;
+  words: OcrWordBox[];
+  image_width: number;
+  image_height: number;
+}
+
+

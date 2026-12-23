@@ -1,4 +1,5 @@
 mod scanner;
+mod windows_ocr;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -344,6 +345,15 @@ async fn scan_documents(options: scanner::ScanOptions) -> Result<scanner::ScanRe
         .map_err(|e| format!("Document scan task failed: {e}"))?
 }
 
+/// Runs native offline Windows 10/11 OCR (`Windows.Media.Ocr.OcrEngine`) on a base64 image
+/// and returns full text plus per-word pixel bounding boxes.
+#[tauri::command]
+async fn windows_ocr_image(image_base64: String) -> Result<windows_ocr::WindowsOcrResult, String> {
+    tauri::async_runtime::spawn_blocking(move || windows_ocr::ocr_image_sync(image_base64))
+        .await
+        .map_err(|e| format!("Windows OCR task failed: {e}"))?
+}
+
 fn resolve_vendors_json_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
@@ -523,6 +533,7 @@ pub fn run() {
             save_pdf_to_dir,
             list_scanners,
             scan_documents,
+            windows_ocr_image,
             get_vendors_json_path,
             read_vendors_json,
             write_vendors_json,

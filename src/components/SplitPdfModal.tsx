@@ -20,6 +20,7 @@ import {
 import { formatInvoiceFilename } from "@/lib/pdfProcessor";
 import {
   exportSplitPdfsToFolder,
+  formatUnknownError,
   getDefaultOutputDirectory,
   loadLocalPdfBytes,
   saveSplitInvoice,
@@ -188,9 +189,7 @@ export const SplitPdfModal: React.FC<SplitPdfModalProps> = ({
         await loadPdfDocument(bytes, filename, () => cancelled);
       } catch (err) {
         if (!cancelled) {
-          setError(
-            err instanceof Error ? err.message : "Failed to load invoice PDF."
-          );
+          setError(formatUnknownError(err, "Failed to load invoice PDF."));
         }
       } finally {
         if (!cancelled) setLoadingPdf(false);
@@ -510,7 +509,7 @@ export const SplitPdfModal: React.FC<SplitPdfModalProps> = ({
       onSplitComplete({ createdInvoices });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to split PDF.");
+      setError(formatUnknownError(err, "Failed to split PDF."));
     } finally {
       setSplitting(false);
       setStatusMessage("");

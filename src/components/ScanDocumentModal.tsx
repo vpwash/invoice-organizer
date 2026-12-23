@@ -18,6 +18,7 @@ import {
 import { createSearchablePdfFromImages } from "@/lib/ocrPdf";
 import { processBatchedPdf } from "@/lib/pdfProcessor";
 import {
+  formatUnknownError,
   getDefaultOutputDirectory,
   isTauriRuntime,
   listScanners,
@@ -86,7 +87,7 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
 
   const [source, setSource] = useState<ScanSource>("auto");
-  const [colorMode, setColorMode] = useState<ScanColorMode>("grayscale");
+  const [colorMode, setColorMode] = useState<ScanColorMode>("color");
   const [dpi, setDpi] = useState<number>(300);
 
   const [pages, setPages] = useState<StagedScanPage[]>([]);
@@ -129,9 +130,7 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
         setSelectedDeviceId("");
       }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to detect WIA scanners."
-      );
+      setError(formatUnknownError(err, "Failed to detect WIA scanners."));
     } finally {
       setLoadingScanners(false);
     }
@@ -191,7 +190,7 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
         }${result.device_name ? ` from ${result.device_name}` : ""}.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to scan document.");
+      setError(formatUnknownError(err, "Failed to scan document."));
     } finally {
       setIsScanning(false);
     }
@@ -229,9 +228,7 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
       }
       setPages((prev) => [...prev, ...imported]);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load selected images."
-      );
+      setError(formatUnknownError(err, "Failed to load selected images."));
     }
   };
 
@@ -270,7 +267,7 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
     setInfoNotice(null);
 
     try {
-      // 1. Convert staged scanned images into a real searchable PDF with embedded OCR text
+      // 1. Convert staged scanned images into an 8.5" x 11" searchable PDF with embedded Windows OCR text
       const { pdfBytes, pageTexts } = await createSearchablePdfFromImages(
         pages,
         {
@@ -326,9 +323,10 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
       onClose();
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to convert scanned pages into an OCR PDF."
+        formatUnknownError(
+          err,
+          "Failed to convert scanned pages into an OCR PDF."
+        )
       );
     } finally {
       setIsConverting(false);
@@ -488,8 +486,8 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
                     disabled={isBusy}
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] focus:border-blue-500 focus:outline-none"
                   >
-                    <option value="grayscale">Grayscale</option>
                     <option value="color">Color</option>
+                    <option value="grayscale">Grayscale</option>
                     <option value="bw">Black &amp; White</option>
                   </select>
                 </label>
@@ -744,8 +742,8 @@ export const ScanDocumentModal: React.FC<ScanDocumentModalProps> = ({
           {/* Footer */}
           <div className="flex items-center justify-between gap-3 border-t border-slate-200 bg-[#F8FAFC] px-5 py-3.5">
             <p className="text-xs text-slate-500">
-              Produces a searchable PDF with embedded selectable OCR text and
-              auto-files into your invoice folders.
+              Creates an 8.5&quot; &times; 11&quot; searchable PDF using Windows
+              OCR and auto-files into your invoice folders.
             </p>
             <div className="flex shrink-0 items-center gap-2">
               <button

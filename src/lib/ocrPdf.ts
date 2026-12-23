@@ -8,11 +8,20 @@ import {
   extractInvoiceNumber,
   matchVendor,
 } from "@/lib/pdfProcessor";
+import { isTauriRuntime, runWindowsOcr } from "@/lib/storage";
 import type {
   OcrPdfProgress,
+  OcrWordBox,
   StagedScanPage,
   VendorConfig,
 } from "@/types/invoice";
+
+/** Standard US Letter dimensions in PDF points (8.5" x 11" at 72 pt/in). */
+export const LETTER_WIDTH_PT = 612;
+export const LETTER_HEIGHT_PT = 792;
+
+/** Cap OCR input dimension safely below Windows OCR's MaxImageDimension (2600/4096px). */
+const MAX_OCR_IMAGE_DIM = 2400;
 
 const INVOICE_KEYWORDS = [
   "INVOICE",
@@ -29,6 +38,13 @@ const INVOICE_KEYWORDS = [
   "ORDER",
 ];
 
+interface CanvasOcrOutput {
+  text: string;
+  words: OcrWordBox[];
+  confidence: number;
+  engine: "windows" | "tesseract";
+}
+
 function scoreOcrQuality(text: string, confidence: number): number {
   const upper = text.toUpperCase();
   let keywordHits = 0;
@@ -37,6 +53,13 @@ function scoreOcrQuality(text: string, confidence: number): number {
   }
   const readableWords = (text.match(/\b[A-Za-z]{3,}\b/g) || []).length;
   return confidence + keywordHits * 12 + Math.min(readableWords, 40) * 0.5;
+}
+
+function estimateWindowsOcrConfidence(text: string, wordCount: number): number {
+  const readableWords = (text.match(/\b[A-Za-z0-9]{2,}\b/g) || []).length;
+  if (readableWords === 0) return 0;
+  const ratio = wordCount > 0 ? Math.min(1, readableWords / wordCount) : 0.7;
+  return Math.min(95, 55 + Math.min(readableWords, 30) * 1.1 + ratio * 15);
 }
 
 function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
@@ -84,10 +107,36 @@ function renderImageToCanvas(
   return canvas;
 }
 
+function resizeCanvasIfNeeded(
+  source: HTMLCanvasElement,
+  maxDimension: number
+): { canvas: HTMLCanvasElement; scaleX: number; scaleY: number; owned: boolean } {
+  const maxSide = Math.max(source.width, source.height);
+  if (maxSide <= maxDimension) {
+    return { canvas: source, scaleX: 1, scaleY: 1, owned: false };
+  }
+  const ratio = maxDimension / maxSide;
+  const resized = document.createElement("canvas");
+  resized.width = Math.max(1, Math.round(source.width * ratio));
+  resized.height = Math.max(1, Math.round(source.height * ratio));
+  const ctx = resized.getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, resized.width, resized.height);
+    ctx.drawImage(source, 0, 0, resized.width, resized.height);
+  }
+  return {
+    canvas: resized,
+    scaleX: source.width / resized.width,
+    scaleY: source.height / resized.height,
+    owned: true,
+  };
+}
+
 function canvasToBytes(
   canvas: HTMLCanvasElement,
   mime: "image/jpeg" | "image/png" = "image/jpeg",
-  quality = 0.92
+  quality = 0.9
 ): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
@@ -112,21 +161,94 @@ function sanitizeWinAnsi(text: string): string {
   return text.replace(/[^\x20-\x7E\xA0-\xFF]/g, " ").trim();
 }
 
-function resolveEffectiveDpi(page: StagedScanPage, width: number): number {
-  if (Number.isFinite(page.dpi) && page.dpi >= 75 && page.dpi <= 1200) {
-    return Math.round(page.dpi);
+/**
+ * Runs OCR on an HTML canvas, preferring native offline Windows OCR (`Windows.Media.Ocr`)
+ * when running in the Tauri desktop app, with automatic fallback to Tesseract.js.
+ */
+async function recognizeCanvas(
+  canvas: HTMLCanvasElement,
+  state: {
+    windowsOcrDisabled: boolean;
+    tesseractWorker: TesseractWorker | null;
   }
-  // Estimate DPI assuming standard 8.5" page width for imported images without DPI metadata
-  const estimated = Math.round(width / 8.5);
-  return Math.min(300, Math.max(150, estimated));
+): Promise<CanvasOcrOutput> {
+  if (isTauriRuntime() && !state.windowsOcrDisabled) {
+    const { canvas: ocrCanvas, scaleX, scaleY, owned } = resizeCanvasIfNeeded(
+      canvas,
+      MAX_OCR_IMAGE_DIM
+    );
+    try {
+      const dataUrl = ocrCanvas.toDataURL("image/jpeg", 0.92);
+      const winRes = await runWindowsOcr(dataUrl);
+      const text = winRes.text.trim();
+      const words: OcrWordBox[] = winRes.words.map((w) => ({
+        text: w.text,
+        x: w.x * scaleX,
+        y: w.y * scaleY,
+        width: w.width * scaleX,
+        height: w.height * scaleY,
+      }));
+      return {
+        text,
+        words,
+        confidence: estimateWindowsOcrConfidence(text, words.length),
+        engine: "windows",
+      };
+    } catch {
+      // Disable Windows OCR for remaining pages in this batch and fall back to Tesseract.js
+      state.windowsOcrDisabled = true;
+    } finally {
+      if (owned) {
+        ocrCanvas.width = 0;
+        ocrCanvas.height = 0;
+      }
+    }
+  }
+
+  if (!state.tesseractWorker) {
+    state.tesseractWorker = await createWorker("eng");
+  }
+  const { canvas: tessCanvas, scaleX, scaleY, owned } = resizeCanvasIfNeeded(
+    canvas,
+    MAX_OCR_IMAGE_DIM
+  );
+  try {
+    const res = await state.tesseractWorker.recognize(
+      tessCanvas,
+      {},
+      { text: true, blocks: true }
+    );
+    const words: OcrWordBox[] = (res.data.words ?? [])
+      .filter((w) => w.text && w.text.trim().length > 0)
+      .map((w) => ({
+        text: w.text,
+        x: w.bbox.x0 * scaleX,
+        y: w.bbox.y0 * scaleY,
+        width: Math.max(1, (w.bbox.x1 - w.bbox.x0) * scaleX),
+        height: Math.max(1, (w.bbox.y1 - w.bbox.y0) * scaleY),
+      }));
+    return {
+      text: res.data.text.trim(),
+      words,
+      confidence: res.data.confidence || 0,
+      engine: "tesseract",
+    };
+  } finally {
+    if (owned) {
+      tessCanvas.width = 0;
+      tessCanvas.height = 0;
+    }
+  }
 }
 
 async function detectImageAutoOrientation(
   img: HTMLImageElement,
   baseRotation: 0 | 90 | 180 | 270,
-  worker: TesseractWorker,
-  initialText: string,
-  initialConfidence: number
+  initial: CanvasOcrOutput,
+  ocrState: {
+    windowsOcrDisabled: boolean;
+    tesseractWorker: TesseractWorker | null;
+  }
 ): Promise<0 | 90 | 180 | 270> {
   const baseW = img.naturalWidth || img.width;
   const baseH = img.naturalHeight || img.height;
@@ -135,31 +257,29 @@ async function detectImageAutoOrientation(
   const effectiveH = swap ? baseW : baseH;
   const isLandscape = effectiveW > effectiveH;
 
-  const upper = initialText.toUpperCase();
+  const upper = initial.text.toUpperCase();
   const keywordHits = INVOICE_KEYWORDS.filter((kw) => upper.includes(kw)).length;
-  if (!isLandscape && initialConfidence >= 72 && keywordHits >= 3) {
+  if (!isLandscape && initial.confidence >= 72 && keywordHits >= 3) {
     return 0;
   }
 
-  const zeroScore = scoreOcrQuality(initialText, initialConfidence);
+  const zeroScore = scoreOcrQuality(initial.text, initial.confidence);
   const candidates: Array<{
     rot: 0 | 90 | 180 | 270;
     confidence: number;
     score: number;
-  }> = [{ rot: 0, confidence: initialConfidence, score: zeroScore }];
+  }> = [{ rot: 0, confidence: initial.confidence, score: zeroScore }];
 
   for (const extraRot of [270, 90] as const) {
     const combined = ((baseRotation + extraRot) % 360) as 0 | 90 | 180 | 270;
     const probeCanvas = renderImageToCanvas(img, combined, 1500);
-    const probe = await worker.recognize(probeCanvas);
+    const probe = await recognizeCanvas(probeCanvas, ocrState);
     probeCanvas.width = 0;
     probeCanvas.height = 0;
-    const text = probe.data.text.trim();
-    const conf = probe.data.confidence || 0;
     candidates.push({
       rot: extraRot,
-      confidence: conf,
-      score: scoreOcrQuality(text, conf),
+      confidence: probe.confidence,
+      score: scoreOcrQuality(probe.text, probe.confidence),
     });
   }
 
@@ -167,15 +287,13 @@ async function detectImageAutoOrientation(
   if (bestSoFar.confidence < 65) {
     const combined180 = ((baseRotation + 180) % 360) as 0 | 90 | 180 | 270;
     const probeCanvas = renderImageToCanvas(img, combined180, 1500);
-    const probe = await worker.recognize(probeCanvas);
+    const probe = await recognizeCanvas(probeCanvas, ocrState);
     probeCanvas.width = 0;
     probeCanvas.height = 0;
-    const text = probe.data.text.trim();
-    const conf = probe.data.confidence || 0;
     candidates.push({
       rot: 180,
-      confidence: conf,
-      score: scoreOcrQuality(text, conf),
+      confidence: probe.confidence,
+      score: scoreOcrQuality(probe.text, probe.confidence),
     });
   }
 
@@ -187,46 +305,59 @@ async function detectImageAutoOrientation(
 }
 
 /**
- * Fallback searchable PDF page builder using pdf-lib: embeds the scanned image and draws
- * invisible OCR text at each recognized word's bounding box so the PDF remains selectable/searchable.
+ * Appends a single US Letter (8.5" x 11" = 612 x 792 pt) searchable PDF page:
+ * scales the scanned image proportionally to fit centered on 8.5" x 11", then overlays
+ * every recognized OCR word invisibly at its exact aligned coordinates.
  */
-async function appendFallbackSearchablePage(
+async function appendLetterSearchablePage(
   outputPdf: PDFDocument,
   canvas: HTMLCanvasElement,
-  dpi: number,
-  words: Array<{
-    text: string;
-    bbox: { x0: number; y0: number; x1: number; y1: number };
-  }>
+  words: OcrWordBox[],
+  fallbackText: string
 ): Promise<void> {
-  const jpegBytes = await canvasToBytes(canvas, "image/jpeg", 0.92);
+  const jpegBytes = await canvasToBytes(canvas, "image/jpeg", 0.9);
   const embeddedImg = await outputPdf.embedJpg(jpegBytes);
-  const pxToPt = 72 / dpi;
-  const pageW = Math.max(72, canvas.width * pxToPt);
-  const pageH = Math.max(72, canvas.height * pxToPt);
 
-  const page = outputPdf.addPage([pageW, pageH]);
+  const page = outputPdf.addPage([LETTER_WIDTH_PT, LETTER_HEIGHT_PT]);
+  const scale = Math.min(
+    LETTER_WIDTH_PT / canvas.width,
+    LETTER_HEIGHT_PT / canvas.height
+  );
+  const drawW = canvas.width * scale;
+  const drawH = canvas.height * scale;
+  const offsetX = (LETTER_WIDTH_PT - drawW) / 2;
+  const offsetY = (LETTER_HEIGHT_PT - drawH) / 2;
+
   page.drawImage(embeddedImg, {
-    x: 0,
-    y: 0,
-    width: pageW,
-    height: pageH,
+    x: offsetX,
+    y: offsetY,
+    width: drawW,
+    height: drawH,
   });
 
+  const font = await outputPdf.embedFont(StandardFonts.Helvetica);
+
   if (words.length > 0) {
-    const font = await outputPdf.embedFont(StandardFonts.Helvetica);
     for (const word of words) {
       const clean = sanitizeWinAnsi(word.text);
       if (!clean) continue;
-      const boxH = Math.max(4, (word.bbox.y1 - word.bbox.y0) * pxToPt);
-      const boxW = Math.max(2, (word.bbox.x1 - word.bbox.x0) * pxToPt);
+
+      const boxW = Math.max(2, word.width * scale);
+      const boxH = Math.max(4, word.height * scale);
       let fontSize = Math.min(72, Math.max(4, boxH * 0.85));
       const measured = font.widthOfTextAtSize(clean, fontSize);
       if (measured > boxW * 1.15 && measured > 0) {
         fontSize = Math.max(4, fontSize * (boxW / measured));
       }
-      const x = Math.max(0, word.bbox.x0 * pxToPt);
-      const y = Math.max(0, pageH - word.bbox.y1 * pxToPt);
+
+      const x = Math.max(0, Math.min(LETTER_WIDTH_PT - 2, offsetX + word.x * scale));
+      const y = Math.max(
+        0,
+        Math.min(
+          LETTER_HEIGHT_PT - 2,
+          offsetY + (canvas.height - (word.y + word.height)) * scale
+        )
+      );
 
       try {
         page.drawText(clean, {
@@ -240,14 +371,33 @@ async function appendFallbackSearchablePage(
         // Skip any unencodable glyph rather than failing the whole PDF
       }
     }
+  } else if (fallbackText.trim().length > 0) {
+    // Fallback if an OCR engine returned text without word bounding boxes
+    const lines = fallbackText.split(/\r?\n/).slice(0, 75);
+    let yCursor = LETTER_HEIGHT_PT - 24;
+    for (const rawLine of lines) {
+      const clean = sanitizeWinAnsi(rawLine).slice(0, 140);
+      if (!clean) continue;
+      try {
+        page.drawText(clean, {
+          x: 24,
+          y: Math.max(12, yCursor),
+          size: 8,
+          font,
+          opacity: 0,
+        });
+      } catch {
+        // Ignore unencodable characters
+      }
+      yCursor -= 10;
+    }
   }
 }
 
 /**
  * Converts one or more scanned/imported page images into a single multi-page
- * searchable PDF with an embedded invisible OCR text layer.
- * Uses Tesseract.js native TessPDFRenderer when available, with an automatic
- * pdf-lib invisible-text-layer fallback.
+ * 8.5" x 11" (US Letter) searchable PDF with an embedded invisible OCR text layer.
+ * Uses native offline Windows OCR on Windows with automatic Tesseract.js fallback.
  */
 export async function createSearchablePdfFromImages(
   pages: StagedScanPage[],
@@ -259,6 +409,7 @@ export async function createSearchablePdfFromImages(
 ): Promise<{
   pdfBytes: Uint8Array;
   pageTexts: string[];
+  engineUsed: "windows" | "tesseract";
 }> {
   if (pages.length === 0) {
     throw new Error("Add or scan at least one page before creating a PDF.");
@@ -272,15 +423,27 @@ export async function createSearchablePdfFromImages(
     stage: "initializing",
     currentPage: 0,
     totalPages: pages.length,
-    message: "Starting local OCR engine...",
+    message: isTauriRuntime()
+      ? "Starting Windows OCR engine..."
+      : "Starting local OCR engine...",
   });
 
-  const worker = await createWorker("eng");
+  const ocrState: {
+    windowsOcrDisabled: boolean;
+    tesseractWorker: TesseractWorker | null;
+  } = {
+    windowsOcrDisabled: false,
+    tesseractWorker: null,
+  };
+
   const outputPdf = await PDFDocument.create();
   outputPdf.setTitle(pdfTitle);
   outputPdf.setCreator("Invoice Organizer");
 
   const pageTexts: string[] = [];
+  let engineUsed: "windows" | "tesseract" = isTauriRuntime()
+    ? "windows"
+    : "tesseract";
 
   try {
     for (let idx = 0; idx < pages.length; idx++) {
@@ -291,31 +454,26 @@ export async function createSearchablePdfFromImages(
         stage: "ocr",
         currentPage: pageNum,
         totalPages: pages.length,
-        message: `Running OCR & building searchable page ${pageNum} of ${pages.length}...`,
+        message: `Running ${
+          isTauriRuntime() && !ocrState.windowsOcrDisabled
+            ? "Windows OCR"
+            : "OCR"
+        } on page ${pageNum} of ${pages.length}...`,
       });
 
       const img = await loadImageElement(page.dataUrl);
       let workingRotation = page.rotation;
       let canvas = renderImageToCanvas(img, workingRotation);
-      const effectiveDpi = resolveEffectiveDpi(page, canvas.width);
 
-      await worker.setParameters({
-        user_defined_dpi: String(effectiveDpi),
-      });
-
-      let recognition = await worker.recognize(
-        canvas,
-        { pdfTitle },
-        { text: true, blocks: true, pdf: true }
-      );
+      let ocrResult = await recognizeCanvas(canvas, ocrState);
+      engineUsed = ocrResult.engine;
 
       if (autoOrient) {
         const extraRot = await detectImageAutoOrientation(
           img,
           workingRotation,
-          worker,
-          recognition.data.text.trim(),
-          recognition.data.confidence || 0
+          ocrResult,
+          ocrState
         );
         if (extraRot !== 0) {
           canvas.width = 0;
@@ -326,49 +484,19 @@ export async function createSearchablePdfFromImages(
             | 180
             | 270;
           canvas = renderImageToCanvas(img, workingRotation);
-          const orientedDpi = resolveEffectiveDpi(page, canvas.width);
-          await worker.setParameters({
-            user_defined_dpi: String(orientedDpi),
-          });
-          recognition = await worker.recognize(
-            canvas,
-            { pdfTitle },
-            { text: true, blocks: true, pdf: true }
-          );
+          ocrResult = await recognizeCanvas(canvas, ocrState);
+          engineUsed = ocrResult.engine;
         }
       }
 
-      pageTexts.push(recognition.data.text.trim());
+      pageTexts.push(ocrResult.text);
 
-      // Prefer Tesseract's native searchable PDF output; fall back to pdf-lib word overlay if unavailable
-      let appendedNative = false;
-      const rawPdf = recognition.data.pdf;
-      if (rawPdf && rawPdf.length > 0) {
-        try {
-          const singlePdf = await PDFDocument.load(new Uint8Array(rawPdf));
-          const copiedPages = await outputPdf.copyPages(
-            singlePdf,
-            singlePdf.getPageIndices()
-          );
-          copiedPages.forEach((p) => outputPdf.addPage(p));
-          appendedNative = copiedPages.length > 0;
-        } catch {
-          appendedNative = false;
-        }
-      }
-
-      if (!appendedNative) {
-        const words = (recognition.data.words ?? []).map((w) => ({
-          text: w.text,
-          bbox: w.bbox,
-        }));
-        await appendFallbackSearchablePage(
-          outputPdf,
-          canvas,
-          effectiveDpi,
-          words
-        );
-      }
+      await appendLetterSearchablePage(
+        outputPdf,
+        canvas,
+        ocrResult.words,
+        ocrResult.text
+      );
 
       canvas.width = 0;
       canvas.height = 0;
@@ -378,13 +506,15 @@ export async function createSearchablePdfFromImages(
       stage: "building",
       currentPage: pages.length,
       totalPages: pages.length,
-      message: "Finalizing searchable OCR PDF...",
+      message: 'Finalizing 8.5" x 11" searchable OCR PDF...',
     });
 
     const pdfBytes = await outputPdf.save();
-    return { pdfBytes, pageTexts };
+    return { pdfBytes, pageTexts, engineUsed };
   } finally {
-    await worker.terminate();
+    if (ocrState.tesseractWorker) {
+      await ocrState.tesseractWorker.terminate();
+    }
   }
 }
 
@@ -494,7 +624,7 @@ export async function splitPdfByPageGroups(
 
 /**
  * Extracts invoice metadata (vendor, date, amount, invoice #) from a split PDF buffer
- * using embedded PDF text, falling back to Tesseract OCR if the split has no text layer.
+ * using embedded PDF text, falling back to Windows OCR / Tesseract OCR if needed.
  */
 export async function extractMetadataFromPdfBytes(
   pdfBytes: Uint8Array,
@@ -512,7 +642,13 @@ export async function extractMetadataFromPdfBytes(
   ocrUsed: boolean;
 }> {
   const doc = await pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise;
-  let ocrWorker: TesseractWorker | null = null;
+  const ocrState: {
+    windowsOcrDisabled: boolean;
+    tesseractWorker: TesseractWorker | null;
+  } = {
+    windowsOcrDisabled: false,
+    tesseractWorker: null,
+  };
   const pageTexts: string[] = [];
   let ocrUsed = false;
 
@@ -528,9 +664,6 @@ export async function extractMetadataFromPdfBytes(
       if (text.length >= 25) {
         pageTexts.push(text);
       } else {
-        if (!ocrWorker) {
-          ocrWorker = await createWorker("eng");
-        }
         const viewport = page.getViewport({ scale: 1.6 });
         const canvas = document.createElement("canvas");
         canvas.width = Math.floor(viewport.width);
@@ -538,8 +671,8 @@ export async function extractMetadataFromPdfBytes(
         const ctx = canvas.getContext("2d");
         if (ctx) {
           await page.render({ canvasContext: ctx, viewport }).promise;
-          const res = await ocrWorker.recognize(canvas);
-          pageTexts.push(res.data.text.trim());
+          const res = await recognizeCanvas(canvas, ocrState);
+          pageTexts.push(res.text);
           ocrUsed = true;
         }
         canvas.width = 0;
@@ -547,7 +680,9 @@ export async function extractMetadataFromPdfBytes(
       }
     }
   } finally {
-    if (ocrWorker) await ocrWorker.terminate();
+    if (ocrState.tesseractWorker) {
+      await ocrState.tesseractWorker.terminate();
+    }
     await doc.destroy();
   }
 
